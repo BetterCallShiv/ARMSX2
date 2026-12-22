@@ -1,17 +1,30 @@
 name: PS2 core for AlphaLemuroid
 
 on:
+  push:
+    branches:
+      - master
+    paths:
+      - 'pcsx2-libretro/**'
+      - 'pcsx2/**'
+      - 'common/**'
+      - '3rdparty/**'
+      - 'cmake/**'
+      - 'bin/resources/**'
+      - 'bin/resources-overlay/**'
+      - 'CMakeLists.txt'
+      - '.github/workflows/libretro_android.yml'
+      - '.github/workflows/scripts/android/**'
   workflow_dispatch:
     inputs:
       action:
         description: What to do
         type: choice
         options:
-          - Build a test core with the newest ARMSX2
-          - Publish the test core
+          - Build with the newest ARMSX2
           - Go back to the previous core
       version:
-        description: ARMSX2 version or commit (empty = newest)
+        description: Other ARMSX2 version or commit (empty = newest)
         type: string
         default: ""
 
@@ -25,7 +38,7 @@ concurrency:
 jobs:
   build:
     name: arm64-v8a
-    if: startsWith(inputs.action, 'Build')
+    if: github.event_name == 'push' || startsWith(inputs.action, 'Build')
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     env:
@@ -41,8 +54,12 @@ jobs:
 
       - name: Merge ARMSX2
         env:
-          VERSION: ${{ inputs.version }}
+          VERSION: ${{ github.event_name == 'push' && 'same' || inputs.version }}
+          GH_TOKEN: ${{ github.token }}
         run: |
+          export RELEASE_NOTES="$RUNNER_TEMP/release-notes.md" SHIPPED="$RUNNER_TEMP/shipped.txt"
+          gh release view android-latest --repo "$GITHUB_REPOSITORY" --json body --jq .body > "$RELEASE_NOTES" || true
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/BetterCallShiv/AlphaLemuroidCores/main/cores_manifest.json | jq -r '.cores.armsx2.sources // [] | .[]' > "$SHIPPED"
           bash .github/workflows/scripts/android/merge-upstream.sh "$VERSION" "$RUNNER_TEMP/release"
           cat "$RUNNER_TEMP/release/notes.md" >> "$GITHUB_STEP_SUMMARY"
 
@@ -114,19 +131,15 @@ jobs:
           persist-credentials: false
 
       - name: Download release files
-        if: startsWith(inputs.action, 'Build')
+        if: needs.build.result == 'success'
         uses: actions/download-artifact@v8
         with:
           name: release
           path: ${{ runner.temp }}/release
 
-      - name: Save test core
-        if: startsWith(inputs.action, 'Build')
-        run: bash .github/workflows/scripts/android/release-libretro-core.sh test "$RUNNER_TEMP/release"
-
-      - name: Publish test core
-        if: startsWith(inputs.action, 'Publish')
-        run: bash .github/workflows/scripts/android/release-libretro-core.sh publish
+      - name: Publish core
+        if: needs.build.result == 'success'
+        run: bash .github/workflows/scripts/android/release-libretro-core.sh publish "$RUNNER_TEMP/release"
 
       - name: Go back to previous core
         if: startsWith(inputs.action, 'Go back')
