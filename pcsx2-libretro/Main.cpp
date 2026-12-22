@@ -179,6 +179,7 @@ static std::unique_ptr<INISettingsInterface> s_base_settings;
 static std::unique_ptr<INISettingsInterface> s_secrets_settings;
 
 static std::atomic<bool> s_shutdown_requested{false};
+static std::atomic<bool> s_unload_requested{false};
 
 // Pending CPU-thread callbacks queued by Host::RunOnCPUThread (same
 // mechanism as the SDL frontend; drained by Host::PumpMessagesOnCPUThread
@@ -811,6 +812,11 @@ void LibretroCore::CPUThreadMain(VMBootParameters initial_params)
 	{
 		MTGS::SetRunIdle(false);
 		MTGS::WaitForClose();
+	}
+
+	{
+		std::unique_lock<std::mutex> lock(s_cpu_queue_lock);
+		s_cpu_queue_cv.wait(lock, []() { return s_unload_requested.load(std::memory_order_acquire); });
 	}
 
 	VMManager::Internal::CPUThreadShutdown();
@@ -2018,6 +2024,27 @@ RETRO_API void retro_reset(void)
 		VMManager::SetState(VMState::Resetting);
 }
 
+static void AnnounceMemoryMap()
+{
+	if (!eeMem)
+		return;
+
+	static retro_memory_descriptor descriptors[2];
+	descriptors[0] = {};
+	descriptors[0].flags = RETRO_MEMDESC_SYSTEM_RAM;
+	descriptors[0].ptr = eeMem->Main;
+	descriptors[0].start = 0x00000000;
+	descriptors[0].len = Ps2MemSize::MainRam;
+	descriptors[1] = {};
+	descriptors[1].flags = RETRO_MEMDESC_SYSTEM_RAM;
+	descriptors[1].ptr = eeMem->Scratch;
+	descriptors[1].start = 0x70000000;
+	descriptors[1].len = Ps2MemSize::Scratch;
+
+	retro_memory_map map = {descriptors, static_cast<unsigned>(std::size(descriptors))};
+	environ_cb(RETRO_ENVIRONMENT_SET_MEMORY_MAPS, &map);
+}
+
 RETRO_API bool retro_load_game(const struct retro_game_info* game)
 {
 	// The frontend asks for the rate again with each game.
@@ -2072,6 +2099,7 @@ RETRO_API bool retro_load_game(const struct retro_game_info* game)
 	// fast_boot stays unset: a value here would override the armsx2_fast_boot option.
 
 	s_shutdown_requested.store(false, std::memory_order_release);
+	s_unload_requested.store(false, std::memory_order_release);
 
 	// Which hardware context to ask for.
 	//
@@ -2329,6 +2357,8 @@ RETRO_API bool retro_load_game(const struct retro_game_info* game)
 	while (!LibretroCore::s_cpu_thread_initialized.load(std::memory_order_acquire))
 		std::this_thread::sleep_for(std::chrono::milliseconds(1));
 
+	AnnounceMemoryMap();
+
 	return true;
 }
 
@@ -2351,6 +2381,10 @@ RETRO_API void retro_unload_game(void)
 #endif
 	SetFramePacing(false);
 	s_shutdown_requested.store(true, std::memory_order_release);
+	{
+		std::lock_guard<std::mutex> lock(s_cpu_queue_lock);
+		s_unload_requested.store(true, std::memory_order_release);
+	}
 	if (VMManager::HasValidVM())
 		VMManager::SetState(VMState::Stopping);
 	s_cpu_queue_cv.notify_all();
@@ -2703,10 +2737,10 @@ RETRO_API unsigned retro_get_region(void)
 
 RETRO_API void* retro_get_memory_data(unsigned id)
 {
-	return nullptr;
+	return (id == RETRO_MEMORY_SYSTEM_RAM && eeMem) ? eeMem->Main : nullptr;
 }
 
 RETRO_API size_t retro_get_memory_size(unsigned id)
 {
-	return 0;
+	return (id == RETRO_MEMORY_SYSTEM_RAM && eeMem) ? Ps2MemSize::MainRam : 0;
 }
