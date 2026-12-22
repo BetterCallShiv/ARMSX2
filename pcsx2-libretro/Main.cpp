@@ -893,6 +893,9 @@ void LibretroCore::CPUThreadMain(VMBootParameters initial_params)
 
 	{
 		std::unique_lock<std::mutex> lock(s_cpu_queue_lock);
+		s_vm_thread_running.store(false, std::memory_order_release);
+		s_cpu_queue.clear();
+		s_cpu_queue_cv.notify_all();
 		s_cpu_queue_cv.wait(lock, []() { return s_unload_requested.load(std::memory_order_acquire); });
 	}
 
