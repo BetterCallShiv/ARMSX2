@@ -181,6 +181,17 @@ static std::unique_ptr<INISettingsInterface> s_secrets_settings;
 static std::atomic<bool> s_shutdown_requested{false};
 static std::atomic<bool> s_unload_requested{false};
 
+using FrameCallback = void (*)(unsigned event);
+static constexpr unsigned FRAME_EVENT_VSYNC = 0;
+static constexpr unsigned FRAME_EVENT_RESET = 1;
+static std::atomic<FrameCallback> s_frame_callback{nullptr};
+
+static void NotifyFrontend(unsigned event)
+{
+	if (const FrameCallback callback = s_frame_callback.load(std::memory_order_acquire))
+		callback(event);
+}
+
 // Pending CPU-thread callbacks queued by Host::RunOnCPUThread (same
 // mechanism as the SDL frontend; drained by Host::PumpMessagesOnCPUThread
 // every vsync).
@@ -515,6 +526,9 @@ void LibretroCore::DrainCPUThreadQueue()
 
 void Host::PumpMessagesOnCPUThread()
 {
+	if (VMManager::Internal::HasBootedELF())
+		NotifyFrontend(FRAME_EVENT_VSYNC);
+
 	if (s_shutdown_requested.load(std::memory_order_acquire) && VMManager::HasValidVM())
 		VMManager::SetState(VMState::Stopping);
 
@@ -756,6 +770,7 @@ void LibretroCore::CPUThreadMain(VMBootParameters initial_params)
 
 			case VMState::Resetting:
 				VMManager::Reset();
+				NotifyFrontend(FRAME_EVENT_RESET);
 				continue;
 
 			case VMState::Stopping:
@@ -2380,6 +2395,7 @@ RETRO_API void retro_unload_game(void)
 	}
 #endif
 	SetFramePacing(false);
+	s_frame_callback.store(nullptr, std::memory_order_release);
 	s_shutdown_requested.store(true, std::memory_order_release);
 	{
 		std::lock_guard<std::mutex> lock(s_cpu_queue_lock);
@@ -2743,4 +2759,9 @@ RETRO_API void* retro_get_memory_data(unsigned id)
 RETRO_API size_t retro_get_memory_size(unsigned id)
 {
 	return (id == RETRO_MEMORY_SYSTEM_RAM && eeMem) ? Ps2MemSize::MainRam : 0;
+}
+
+extern "C" RETRO_API void retro_armsx2_set_frame_callback(void (*callback)(unsigned event))
+{
+	s_frame_callback.store(callback, std::memory_order_release);
 }

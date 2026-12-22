@@ -50,6 +50,10 @@ if [ "$EXPORTS" -lt 25 ]; then
 	echo "::error title=Exports missing::only $EXPORTS retro functions found"
 	exit 1
 fi
+if ! "$TOOLS/llvm-nm" -D --defined-only "$OUTPUT/armsx2_libretro_android.so" | awk '{print $3}' | grep -x retro_armsx2_set_frame_callback > /dev/null; then
+	echo "::error title=Exports missing::no frame callback"
+	exit 1
+fi
 
 "$TOOLS/llvm-readelf" -l "$OUTPUT/armsx2_libretro_android.so" | grep LOAD
 "$TOOLS/llvm-readelf" -d "$OUTPUT/armsx2_libretro_android.so" | grep NEEDED
