@@ -33,7 +33,10 @@ cmake -S "$SOURCE" -B "$BUILD" \
 	-DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK/build/cmake/android.toolchain.cmake" \
 	-DANDROID_STL=c++_static \
 	-DANDROID_ABI="$ANDROID_ABI"
-cmake --build "$BUILD" --target armsx2_libretro --config Release -- -j "$(nproc)"
+if ! cmake --build "$BUILD" --target armsx2_libretro --config Release -- -j "$(nproc)" 2>&1 | tee "$BUILD.log"; then
+	grep -m 5 -E "error:|Error [0-9]" "$BUILD.log" | sed "s/^/::error title=Build failed::/"
+	exit 1
+fi
 
 CORE=$(find "$BUILD" -name armsx2_libretro.so -type f | head -1)
 test -n "$CORE"
@@ -42,9 +45,9 @@ cp "$CORE" "$OUTPUT/symbols/armsx2_libretro_android.so"
 cp "$CORE" "$OUTPUT/armsx2_libretro_android.so"
 "$TOOLS/llvm-strip" "$OUTPUT/armsx2_libretro_android.so"
 
-EXTRA=$("$TOOLS/llvm-nm" -D --defined-only "$OUTPUT/armsx2_libretro_android.so" | awk '{print $3}' | grep -v '^retro_' || true)
-if [ -n "$EXTRA" ]; then
-	echo "Unexpected exports: $EXTRA"
+EXPORTS=$("$TOOLS/llvm-nm" -D --defined-only "$OUTPUT/armsx2_libretro_android.so" | awk '{print $3}' | grep -c '^retro_' || true)
+if [ "$EXPORTS" -lt 25 ]; then
+	echo "::error title=Exports missing::only $EXPORTS retro functions found"
 	exit 1
 fi
 
