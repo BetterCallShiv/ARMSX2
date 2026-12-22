@@ -1,0 +1,63 @@
+name: Libretro core for Android
+
+on:
+  push:
+    branches:
+      - libretro-memory
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: arm64-v8a
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      ANDROID_ABI: arm64-v8a
+      ANDROID_API: 28
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+
+      - name: Install Packages
+        run: |
+          sudo apt-get update
+          sudo apt-get -y install cmake ninja-build python3 git ca-certificates flex bison
+
+      - name: Install NDK
+        run: |
+          curl -fL --retry 3 -o "$RUNNER_TEMP/ndk.zip" https://dl.google.com/android/repository/android-ndk-r29-linux.zip
+          echo "87e2bb7e9be5d6a1c6cdf5ec40dd4e0c6d07c30b  $RUNNER_TEMP/ndk.zip" | sha1sum -c -
+          unzip -q "$RUNNER_TEMP/ndk.zip" -d "$RUNNER_TEMP"
+          rm "$RUNNER_TEMP/ndk.zip"
+          echo "ANDROID_NDK=$RUNNER_TEMP/android-ndk-r29" >> "$GITHUB_ENV"
+
+      - name: Cache Dependencies
+        id: cache-deps
+        uses: actions/cache@v6
+        with:
+          path: ~/deps
+          key: libretro-android-arm64-v8a-28-r29-${{ hashFiles('.github/workflows/scripts/android/build-dependencies.sh') }}
+
+      - name: Build Dependencies
+        if: steps.cache-deps.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$HOME/deps" "$RUNNER_TEMP/deps-work"
+          cd "$RUNNER_TEMP/deps-work"
+          bash "$GITHUB_WORKSPACE/.github/workflows/scripts/android/build-dependencies.sh" "$HOME/deps"
+
+      - name: Build Core
+        run: bash .github/workflows/scripts/android/build-libretro-core.sh "$RUNNER_TEMP/build" "$HOME/deps" "$RUNNER_TEMP/out/core"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: armsx2-libretro-android-arm64-v8a
+          path: ${{ runner.temp }}/out

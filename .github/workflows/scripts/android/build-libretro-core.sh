@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [ "$#" -ne 3 ]; then
+	echo "Syntax: $0 <build-directory> <dependency-prefix> <output-directory>"
+	exit 1
+fi
+
+SOURCE=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)
+SOURCE="${ARMSX2_SOURCE:-$SOURCE}"
+BUILD="$1"
+DEPS=$(realpath "$2")
+OUTPUT="$3"
+TOOLS="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+
+cmake -S "$SOURCE" -B "$BUILD" \
+	-DCMAKE_BUILD_TYPE=Release \
+	-DCMAKE_PREFIX_PATH="$DEPS" \
+	-DCMAKE_FIND_ROOT_PATH="$DEPS" \
+	-DENABLE_LIBRETRO=ON \
+	-DENABLE_QT_UI=OFF \
+	-DENABLE_SDL_FRONTEND=OFF \
+	-DENABLE_GSRUNNER=OFF \
+	-DENABLE_TESTS=OFF \
+	-DENABLE_RECOMPILER_TEST_HOOKS=OFF \
+	-DENABLE_SETCAP=OFF \
+	-DUSE_BACKTRACE=OFF \
+	-DX11_API=OFF \
+	-DWAYLAND_API=OFF \
+	-DDISABLE_ADVANCE_SIMD=TRUE \
+	-DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON \
+	-DANDROID_PLATFORM="android-$ANDROID_API" \
+	-DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK/build/cmake/android.toolchain.cmake" \
+	-DANDROID_STL=c++_static \
+	-DANDROID_ABI="$ANDROID_ABI"
+cmake --build "$BUILD" --target armsx2_libretro --config Release -- -j "$(nproc)"
+
+CORE=$(find "$BUILD" -name armsx2_libretro.so -type f | head -1)
+test -n "$CORE"
+mkdir -p "$OUTPUT/symbols"
+cp "$CORE" "$OUTPUT/symbols/armsx2_libretro_android.so"
+cp "$CORE" "$OUTPUT/armsx2_libretro_android.so"
+"$TOOLS/llvm-strip" "$OUTPUT/armsx2_libretro_android.so"
+
+EXTRA=$("$TOOLS/llvm-nm" -D --defined-only "$OUTPUT/armsx2_libretro_android.so" | awk '{print $3}' | grep -v '^retro_' || true)
+if [ -n "$EXTRA" ]; then
+	echo "Unexpected exports: $EXTRA"
+	exit 1
+fi
+
+"$TOOLS/llvm-readelf" -l "$OUTPUT/armsx2_libretro_android.so" | grep LOAD
+"$TOOLS/llvm-readelf" -d "$OUTPUT/armsx2_libretro_android.so" | grep NEEDED
+git -C "$SOURCE" rev-parse HEAD > "$OUTPUT/commit.txt"
+(cd "$OUTPUT" && sha256sum armsx2_libretro_android.so > sha256.txt)
+SIZE=$(stat -c %s "$OUTPUT/armsx2_libretro_android.so")
+echo "::notice title=$(basename "$OUTPUT")::commit $(cat "$OUTPUT/commit.txt"), $SIZE bytes, sha256 $(cut -d' ' -f1 "$OUTPUT/sha256.txt")"
