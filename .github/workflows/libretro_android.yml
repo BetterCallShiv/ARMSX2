@@ -1,21 +1,31 @@
-name: Libretro core for Android
+name: PS2 core for AlphaLemuroid
 
 on:
-  push:
-    branches:
-      - libretro-memory
   workflow_dispatch:
+    inputs:
+      action:
+        description: What to do
+        type: choice
+        options:
+          - Build a test core with the newest ARMSX2
+          - Publish the test core
+          - Go back to the previous core
+      version:
+        description: ARMSX2 version or commit (empty = newest)
+        type: string
+        default: ""
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ps2-core
+  cancel-in-progress: false
 
 jobs:
   build:
     name: arm64-v8a
+    if: startsWith(inputs.action, 'Build')
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     env:
@@ -25,6 +35,16 @@ jobs:
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Merge ARMSX2
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          bash .github/workflows/scripts/android/merge-upstream.sh "$VERSION" "$RUNNER_TEMP/release"
+          cat "$RUNNER_TEMP/release/notes.md" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Install Packages
         run: |
@@ -61,3 +81,53 @@ jobs:
         with:
           name: armsx2-libretro-android-arm64-v8a
           path: ${{ runner.temp }}/out
+
+      - name: Package Core
+        run: |
+          cp "$RUNNER_TEMP/out/core/armsx2_libretro_android.so" "$RUNNER_TEMP/release/"
+          cd "$RUNNER_TEMP/release"
+          zip -9 armsx2_libretro_android-arm64-v8a.zip armsx2_libretro_android.so changes.patch notes.md
+          rm armsx2_libretro_android.so changes.patch
+
+      - name: Upload release files
+        uses: actions/upload-artifact@v7
+        with:
+          name: release
+          path: ${{ runner.temp }}/release
+
+  release:
+    name: Release
+    needs: build
+    if: ${{ !cancelled() && github.ref == 'refs/heads/master' && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Download release files
+        if: startsWith(inputs.action, 'Build')
+        uses: actions/download-artifact@v8
+        with:
+          name: release
+          path: ${{ runner.temp }}/release
+
+      - name: Save test core
+        if: startsWith(inputs.action, 'Build')
+        run: bash .github/workflows/scripts/android/release-libretro-core.sh test "$RUNNER_TEMP/release"
+
+      - name: Publish test core
+        if: startsWith(inputs.action, 'Publish')
+        run: bash .github/workflows/scripts/android/release-libretro-core.sh publish
+
+      - name: Go back to previous core
+        if: startsWith(inputs.action, 'Go back')
+        run: bash .github/workflows/scripts/android/release-libretro-core.sh restore
