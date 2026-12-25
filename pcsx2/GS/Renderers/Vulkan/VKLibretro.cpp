@@ -133,8 +133,25 @@ namespace VKLibretro
 
 	void InstallWraps()
 	{
-		s_vkGetInstanceProcAddr_org = vkGetInstanceProcAddr;
-		vkGetInstanceProcAddr = vkGetInstanceProcAddr_libretro;
+		if (vkGetInstanceProcAddr != vkGetInstanceProcAddr_libretro)
+		{
+			s_vkGetInstanceProcAddr_org =
+				Init.get_instance_proc_addr ? Init.get_instance_proc_addr : vkGetInstanceProcAddr;
+			vkGetInstanceProcAddr = vkGetInstanceProcAddr_libretro;
+		}
+		else if (Init.get_instance_proc_addr)
+		{
+			s_vkGetInstanceProcAddr_org = Init.get_instance_proc_addr;
+		}
+	}
+
+	void SetFrontendGetInstanceProcAddr(PFN_vkGetInstanceProcAddr proc)
+	{
+		if (!proc)
+			return;
+		s_vkGetInstanceProcAddr_org = proc;
+		if (vkGetInstanceProcAddr != vkGetInstanceProcAddr_libretro)
+			vkGetInstanceProcAddr = vkGetInstanceProcAddr_libretro;
 	}
 
 	void SetHWRenderInterface(void* iface)
