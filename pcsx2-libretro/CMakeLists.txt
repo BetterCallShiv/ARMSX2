@@ -34,7 +34,7 @@ set_target_properties(pcsx2-libretro PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 # Only export the retro_* entry points; PCSX2's internal symbols must not
 # leak into (or collide with) the frontend process.
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR ANDROID)
 	target_link_options(pcsx2-libretro PRIVATE
 		"-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/link.T")
 	set_target_properties(pcsx2-libretro PROPERTIES

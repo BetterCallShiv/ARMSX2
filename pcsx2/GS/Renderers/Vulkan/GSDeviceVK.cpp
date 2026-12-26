@@ -4170,13 +4170,20 @@ bool GSDeviceVK::CreateDeviceAndSwapChain()
 
 	Error error;
 	// The libretro frontend loads the library (and installs the negotiation
-	// wraps) before GS opens; loading twice trips the loader's assert.
-	if (!Vulkan::IsVulkanLibraryLoaded() && !Vulkan::LoadVulkanLibrary(&error))
+	// wraps) before GS opens; loading twice trips the loader's assert. When the
+	// frontend provides get_instance_proc_addr (e.g. a custom Vulkan driver),
+	// skip loading system libvulkan.so and ensure the wraps stay installed.
+	if (!(VKLibretro::Active && VKLibretro::Init.get_instance_proc_addr != nullptr))
 	{
-		Error::AddPrefix(&error, "Failed to load Vulkan library. Does your GPU and/or driver support Vulkan?\nThe error was:\n");
-		Host::ReportErrorAsync("Error", error.GetDescription());
-		return false;
+		if (!Vulkan::IsVulkanLibraryLoaded() && !Vulkan::LoadVulkanLibrary(&error))
+		{
+			Error::AddPrefix(&error, "Failed to load Vulkan library. Does your GPU and/or driver support Vulkan?\nThe error was:\n");
+			Host::ReportErrorAsync("Error", error.GetDescription());
+			return false;
+		}
 	}
+	if (VKLibretro::Active)
+		VKLibretro::InstallWraps();
 
 	if (!AcquireWindow(true))
 		return false;

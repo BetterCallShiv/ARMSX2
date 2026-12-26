@@ -72,9 +72,18 @@ else
 fi
 
 MAIN=pcsx2-libretro/Main.cpp
-for LINE in "NotifyFrontend(FRAME_EVENT_VSYNC);" "NotifyFrontend(FRAME_EVENT_RESET);" "	AnnounceMemoryMap();"; do
+for LINE in \
+	"NotifyFrontend(FRAME_EVENT_VSYNC);" \
+	"NotifyFrontend(FRAME_EVENT_RESET);" \
+	"	AnnounceMemoryMap();" \
+	"s_unload_requested.load(std::memory_order_acquire)" \
+	"VKLibretro::SetFrontendGetInstanceProcAddr(get_instance_proc_addr);"; do
 	[ "$(grep -cF "$LINE" "$MAIN")" -eq 1 ] || fail "Our changes are incomplete" "'${LINE#	}' is not there exactly once in $MAIN."
 done
+[ "$(grep -cF "void SetFrontendGetInstanceProcAddr(" pcsx2/GS/Renderers/Vulkan/VKLibretro.cpp)" -eq 1 ] ||
+	fail "Our changes are incomplete" "SetFrontendGetInstanceProcAddr is missing in VKLibretro.cpp."
+[ "$(grep -cF "VKLibretro::InstallWraps();" pcsx2/GS/Renderers/Vulkan/GSDeviceVK.cpp)" -eq 1 ] ||
+	fail "Our changes are incomplete" "VKLibretro::InstallWraps() guard is missing in GSDeviceVK.cpp."
 awk '/^void VMManager::Internal::PollInputOnCPUThread\(/{inside=1} inside && /Host::PumpMessagesOnCPUThread\(\);/{found=1} inside && /^}/{exit} END{exit !found}' pcsx2/VMManager.cpp &&
 	grep -qF "VMManager::Internal::PollInputOnCPUThread();" pcsx2/Counters.cpp ||
 	fail "ARMSX2 has changed" "The console no longer calls PumpMessagesOnCPUThread at every vsync, achievements would not work."

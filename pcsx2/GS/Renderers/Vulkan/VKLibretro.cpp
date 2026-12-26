@@ -52,17 +52,31 @@ namespace VKLibretro
 		for (unsigned i = 0; i < Init.num_required_device_extensions; i++)
 			AddNameUnique(exts, Init.required_device_extensions[i]);
 
-		// pEnabledFeatures may be null when features come in through pNext
-		// (VkPhysicalDeviceFeatures2); only merge the plain struct case.
-		VkPhysicalDeviceFeatures features{};
-		if (info.pEnabledFeatures)
-			features = *info.pEnabledFeatures;
-		if (Init.required_features)
+		// Per VUID-VkDeviceCreateInfo-pNext-00373, pEnabledFeatures must stay
+		// null when VkPhysicalDeviceFeatures2 is chained in pNext.
+		bool has_features2_in_pnext = false;
+		for (const auto* header = static_cast<const VkBaseInStructure*>(info.pNext); header != nullptr;
+			header = header->pNext)
 		{
-			for (unsigned i = 0; i < sizeof(VkPhysicalDeviceFeatures) / sizeof(VkBool32); i++)
+			if (header->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2)
 			{
-				if (reinterpret_cast<const VkBool32*>(Init.required_features)[i])
-					reinterpret_cast<VkBool32*>(&features)[i] = VK_TRUE;
+				has_features2_in_pnext = true;
+				break;
+			}
+		}
+
+		VkPhysicalDeviceFeatures features{};
+		if (!has_features2_in_pnext)
+		{
+			if (info.pEnabledFeatures)
+				features = *info.pEnabledFeatures;
+			if (Init.required_features)
+			{
+				for (unsigned i = 0; i < sizeof(VkPhysicalDeviceFeatures) / sizeof(VkBool32); i++)
+				{
+					if (reinterpret_cast<const VkBool32*>(Init.required_features)[i])
+						reinterpret_cast<VkBool32*>(&features)[i] = VK_TRUE;
+				}
 			}
 		}
 
@@ -70,7 +84,7 @@ namespace VKLibretro
 		info.ppEnabledLayerNames = info.enabledLayerCount ? layers.data() : nullptr;
 		info.enabledExtensionCount = static_cast<uint32_t>(exts.size());
 		info.ppEnabledExtensionNames = info.enabledExtensionCount ? exts.data() : nullptr;
-		if (info.pEnabledFeatures || Init.required_features)
+		if (!has_features2_in_pnext && (info.pEnabledFeatures || Init.required_features))
 			info.pEnabledFeatures = &features;
 
 		const VkResult res = s_vkCreateDevice_org(physicalDevice, &info, pAllocator, pDevice);
@@ -96,6 +110,8 @@ namespace VKLibretro
 
 	static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr_libretro(VkDevice device, const char* pName)
 	{
+		if (!s_vkGetDeviceProcAddr_org)
+			return nullptr;
 		PFN_vkVoidFunction fptr = s_vkGetDeviceProcAddr_org(device, pName);
 		if (!fptr)
 			return fptr;
@@ -105,6 +121,8 @@ namespace VKLibretro
 	static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr_libretro(
 		VkInstance instance, const char* pName)
 	{
+		if (!s_vkGetInstanceProcAddr_org)
+			return nullptr;
 		PFN_vkVoidFunction fptr = s_vkGetInstanceProcAddr_org(instance, pName);
 		if (!fptr)
 			return fptr;
@@ -150,8 +168,7 @@ namespace VKLibretro
 		if (!proc)
 			return;
 		s_vkGetInstanceProcAddr_org = proc;
-		if (vkGetInstanceProcAddr != vkGetInstanceProcAddr_libretro)
-			vkGetInstanceProcAddr = vkGetInstanceProcAddr_libretro;
+		vkGetInstanceProcAddr = vkGetInstanceProcAddr_libretro;
 	}
 
 	void SetHWRenderInterface(void* iface)
@@ -193,6 +210,14 @@ namespace VKLibretro
 
 	void Shutdown()
 	{
+		if (Vulkan::IsVulkanLibraryLoaded())
+			Vulkan::UnloadVulkanLibrary();
+		else if (vkGetInstanceProcAddr == vkGetInstanceProcAddr_libretro)
+			vkGetInstanceProcAddr = nullptr;
+		s_vkGetInstanceProcAddr_org = nullptr;
+		s_vkGetDeviceProcAddr_org = nullptr;
+		s_vkCreateDevice_org = nullptr;
+		s_vkQueueSubmit_org = nullptr;
 		Init = InitInfo();
 		s_hw_render = nullptr;
 		s_handoff.Reset();
