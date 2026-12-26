@@ -195,6 +195,7 @@ add_pcsx2_test(recompiler_tests
 	mvu_block_sharing_cycles_tests.cpp
 	mvu_progcache_disk_tests.cpp
 	mvu_waitmtvu_stub_tests.cpp
+	vu0_vu1_window_wait_tests.cpp
 	mvu_ebit_exit_tests.cpp
 	mvu_second_boot_tests.cpp
 	vuaot_frontend_tests.cpp
@@ -209,6 +210,7 @@ add_pcsx2_test(recompiler_tests
 	model_call_contract_tests.cpp
 	mvu_ibit_hack_tests.cpp
 	mvu_branch_wrap_tests.cpp
+	mvu_deep_chain_tests.cpp
 	mvu_compile_history_tests.cpp
 	mvu_flag_lookahead_range_tests.cpp
 	vu1_micro_address_tests.cpp
