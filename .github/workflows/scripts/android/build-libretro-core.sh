@@ -55,7 +55,22 @@ if ! "$TOOLS/llvm-nm" -D --defined-only "$OUTPUT/armsx2_libretro_android.so" | a
 	exit 1
 fi
 
-"$TOOLS/llvm-readelf" -l "$OUTPUT/armsx2_libretro_android.so" | grep LOAD
+LOAD_OUTPUT=$("$TOOLS/llvm-readelf" -lW "$OUTPUT/armsx2_libretro_android.so")
+echo "$LOAD_OUTPUT" | grep '^  LOAD '
+LOAD_COUNT=0
+while read -r align; do
+	[ -n "$align" ] || continue
+	LOAD_COUNT=$((LOAD_COUNT + 1))
+	if (( align < 0x4000 )); then
+		echo "::error title=Page alignment::LOAD segment alignment below 16 KB ($align)"
+		exit 1
+	fi
+done < <(echo "$LOAD_OUTPUT" | awk '$1 == "LOAD" { print $NF }')
+if [ "$LOAD_COUNT" -eq 0 ]; then
+	echo "::error title=Page alignment::No LOAD segments found in core binary"
+	exit 1
+fi
+
 "$TOOLS/llvm-readelf" -d "$OUTPUT/armsx2_libretro_android.so" | grep NEEDED
 git -C "$SOURCE" rev-parse HEAD > "$OUTPUT/commit.txt"
 (cd "$OUTPUT" && sha256sum armsx2_libretro_android.so > sha256.txt)

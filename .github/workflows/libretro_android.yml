@@ -14,19 +14,18 @@ on:
       - 'bin/resources-overlay/**'
       - 'CMakeLists.txt'
       - '.github/workflows/libretro_android.yml'
-      - '.github/workflows/scripts/android/**'
+      - '.github/workflows/scripts/android/build-dependencies.sh'
+      - '.github/workflows/scripts/android/build-libretro-core.sh'
+      - '.github/workflows/scripts/android/verify-fork-guards.sh'
   workflow_dispatch:
     inputs:
       action:
         description: What to do
         type: choice
         options:
-          - Build with the newest ARMSX2
+          - Build & release my repo
+          - Build only (test artifact)
           - Go back to the previous core
-      version:
-        description: Other ARMSX2 version or commit (empty = newest)
-        type: string
-        default: ""
 
 permissions:
   contents: read
@@ -52,16 +51,8 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Merge ARMSX2
-        env:
-          VERSION: ${{ github.event_name == 'push' && 'same' || inputs.version }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          export RELEASE_NOTES="$RUNNER_TEMP/release-notes.md" SHIPPED="$RUNNER_TEMP/shipped.txt"
-          gh release view android-latest --repo "$GITHUB_REPOSITORY" --json body --jq .body > "$RELEASE_NOTES" || true
-          curl -fsSL --retry 3 https://raw.githubusercontent.com/BetterCallShiv/AlphaLemuroidCores/main/cores_manifest.json | jq -r '.cores.armsx2.sources // [] | .[]' > "$SHIPPED"
-          bash .github/workflows/scripts/android/merge-upstream.sh "$VERSION" "$RUNNER_TEMP/release"
-          cat "$RUNNER_TEMP/release/notes.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Verify fork guards
+        run: bash .github/workflows/scripts/android/verify-fork-guards.sh
 
       - name: Install Packages
         run: |
@@ -93,6 +84,13 @@ jobs:
       - name: Build Core
         run: bash .github/workflows/scripts/android/build-libretro-core.sh "$RUNNER_TEMP/build" "$HOME/deps" "$RUNNER_TEMP/out/core"
 
+      - name: Generate Release Notes
+        run: |
+          export SHIPPED="$RUNNER_TEMP/shipped.txt"
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/BetterCallShiv/AlphaLemuroidCores/main/cores_manifest.json | jq -r '.cores.armsx2.sources // [] | .[]' > "$SHIPPED" || true
+          bash .github/workflows/scripts/android/generate-notes.sh "$RUNNER_TEMP/release" "$RUNNER_TEMP/out/core/sha256.txt"
+          cat "$RUNNER_TEMP/release/notes.md" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
@@ -115,7 +113,16 @@ jobs:
   release:
     name: Release
     needs: build
-    if: ${{ !cancelled() && github.ref == 'refs/heads/master' && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
+    if: >-
+      ${{
+        !cancelled() &&
+        github.event_name == 'workflow_dispatch' &&
+        github.ref == 'refs/heads/master' &&
+        (
+          (inputs.action == 'Build & release my repo' && needs.build.result == 'success') ||
+          inputs.action == 'Go back to the previous core'
+        )
+      }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -131,16 +138,16 @@ jobs:
           persist-credentials: false
 
       - name: Download release files
-        if: needs.build.result == 'success'
+        if: inputs.action == 'Build & release my repo' && needs.build.result == 'success'
         uses: actions/download-artifact@v8
         with:
           name: release
           path: ${{ runner.temp }}/release
 
       - name: Publish core
-        if: needs.build.result == 'success'
+        if: inputs.action == 'Build & release my repo' && needs.build.result == 'success'
         run: bash .github/workflows/scripts/android/release-libretro-core.sh publish "$RUNNER_TEMP/release"
 
       - name: Go back to previous core
-        if: startsWith(inputs.action, 'Go back')
+        if: inputs.action == 'Go back to the previous core'
         run: bash .github/workflows/scripts/android/release-libretro-core.sh restore

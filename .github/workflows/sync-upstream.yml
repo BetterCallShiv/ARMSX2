@@ -1,0 +1,55 @@
+name: Sync upstream ARMSX2
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: ARMSX2 commit or tag to sync (empty = newest)
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: ps2-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Open upstream sync PR
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+
+    steps:
+      - name: Checkout master
+        uses: actions/checkout@v7
+        with:
+          ref: master
+          fetch-depth: 0
+
+      - name: Merge upstream ARMSX2
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          bash .github/workflows/scripts/android/merge-upstream.sh "${VERSION:-newest}" "$RUNNER_TEMP/sync"
+          cat "$RUNNER_TEMP/sync/status.env" >> "$GITHUB_ENV"
+          if [ -f "$RUNNER_TEMP/sync/pr-body.md" ]; then
+            cat "$RUNNER_TEMP/sync/pr-body.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Push sync branch and open PR
+        if: env.SYNC_STATUS == 'merged'
+        run: |
+          BRANCH="sync/armsx2-${UPSTREAM_SHORT}"
+          git push --force origin "HEAD:refs/heads/${BRANCH}"
+          EXISTING=$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number' || true)
+          if [ -n "$EXISTING" ]; then
+            gh pr edit "$EXISTING" --title "Sync ARMSX2 ${UPSTREAM_SHORT}" --body-file "$RUNNER_TEMP/sync/pr-body.md"
+          else
+            gh pr create --base master --head "$BRANCH" --title "Sync ARMSX2 ${UPSTREAM_SHORT}" --body-file "$RUNNER_TEMP/sync/pr-body.md"
+          fi
