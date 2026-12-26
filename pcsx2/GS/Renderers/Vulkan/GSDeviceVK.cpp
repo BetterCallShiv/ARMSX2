@@ -4170,9 +4170,7 @@ bool GSDeviceVK::CreateDeviceAndSwapChain()
 
 	Error error;
 	// The libretro frontend loads the library (and installs the negotiation
-	// wraps) before GS opens; loading twice trips the loader's assert. When the
-	// frontend provides get_instance_proc_addr (e.g. a custom Vulkan driver),
-	// skip loading system libvulkan.so and ensure the wraps stay installed.
+	// wraps) before GS opens; loading twice trips the loader's assert.
 	if (!(VKLibretro::Active && VKLibretro::Init.get_instance_proc_addr != nullptr))
 	{
 		if (!Vulkan::IsVulkanLibraryLoaded() && !Vulkan::LoadVulkanLibrary(&error))

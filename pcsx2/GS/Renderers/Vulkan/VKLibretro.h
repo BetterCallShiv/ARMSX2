@@ -48,8 +48,6 @@ namespace VKLibretro
 	// wrapper. Call after Vulkan::LoadVulkanLibrary(), before GS opens.
 	void InstallWraps();
 
-	// Route wrapped Vulkan calls through the frontend's vkGetInstanceProcAddr
-	// (e.g. a custom Turnip driver opened by the frontend via libadrenotools).
 	void SetFrontendGetInstanceProcAddr(PFN_vkGetInstanceProcAddr proc);
 
 	// The retro_hw_render_interface_vulkan acquired after context_reset

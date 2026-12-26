@@ -52,8 +52,6 @@ namespace VKLibretro
 		for (unsigned i = 0; i < Init.num_required_device_extensions; i++)
 			AddNameUnique(exts, Init.required_device_extensions[i]);
 
-		// Per VUID-VkDeviceCreateInfo-pNext-00373, pEnabledFeatures must stay
-		// null when VkPhysicalDeviceFeatures2 is chained in pNext.
 		bool has_features2_in_pnext = false;
 		for (const auto* header = static_cast<const VkBaseInStructure*>(info.pNext); header != nullptr;
 			header = header->pNext)
