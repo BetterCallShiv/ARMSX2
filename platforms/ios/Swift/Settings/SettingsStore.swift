@@ -177,10 +177,7 @@ final class SettingsStore {
     }}
     var audioFastForwardVolume: Int = 100 { didSet { commit(Self._audioFastForwardVolumeConfig, audioFastForwardVolume) } }
     var audioSwapChannels: Bool = false { didSet { commit(Self._audioSwapChannelsConfig, audioSwapChannels) } }
-    var lightweightAudio: Bool = false { didSet {
-        commit(Self._lightweightAudioConfig, lightweightAudio)
-        requestGraphicsApplyGuarded()
-    }}
+    var lightweightAudio: Bool = false { didSet { commit(Self._lightweightAudioConfig, lightweightAudio) } }
     var neonReverb: Bool = false { didSet { commit(Self._neonReverbConfig, neonReverb) } }
     var ntscFramerate: Float {
         didSet {
@@ -381,6 +378,8 @@ final class SettingsStore {
     var cropTop: Int = 0 { didSet { commit(Self._cropTopConfig, cropTop) } }
     var cropRight: Int = 0 { didSet { commit(Self._cropRightConfig, cropRight) } }
     var cropBottom: Int = 0 { didSet { commit(Self._cropBottomConfig, cropBottom) } }
+    var presetKeptAnisotropy: Int = 0 { didSet { commit(Self._presetKeptAnisotropyConfig, presetKeptAnisotropy) } }
+    var presetKeptTextureUpscale: Int = 0 { didSet { commit(Self._presetKeptTextureUpscaleConfig, presetKeptTextureUpscale) } }
     var autoProgressiveScan: Bool = false { didSet { commit(Self._autoProgressiveScanConfig, autoProgressiveScan) } }
     // The GS takes these from the bridge, not from a settings reload.
     var sideBySideVR: Bool = false { didSet {
@@ -523,7 +522,12 @@ final class SettingsStore {
     }}
 
     let controller: Controller
-    var appLanguage: AppLanguage = .system { didSet { commit(Self._appLanguageConfig, appLanguage) } }
+    var appLanguage: AppLanguage = .system {
+        didSet {
+            commit(Self._appLanguageConfig, appLanguage)
+            appLanguage.applyToOverlay()
+        }
+    }
 
     var autoOpenStikDebug: Bool = false { didSet { commit(Self._autoOpenStikDebugConfig, autoOpenStikDebug) } }
     var jitScriptProtocol = JITScriptProtocol.defaultValue {
@@ -715,6 +719,8 @@ final class SettingsStore {
         cropTop = Self._cropTopConfig.load()
         cropRight = Self._cropRightConfig.load()
         cropBottom = Self._cropBottomConfig.load()
+        presetKeptAnisotropy = Self._presetKeptAnisotropyConfig.load()
+        presetKeptTextureUpscale = Self._presetKeptTextureUpscaleConfig.load()
         autoProgressiveScan = Self._autoProgressiveScanConfig.load()
         sideBySideVR = Self._sideBySideVRConfig.load()
         vrSize = Self._vrSizeConfig.load()
@@ -771,6 +777,7 @@ final class SettingsStore {
         appearance = Appearance()
         network.normalizeDEV9Settings()
         VPadSkinLibraryStore.shared.adoptLegacySelection(controller.virtualPadSkin)
+        appLanguage.applyToOverlay()
         Self._aspectRatioConfig.write(aspectRatio)
         // The saved per-item flags are the source of truth, so applying the preset here
         // would rewrite every one of them. Seed the Custom snapshot once instead, or

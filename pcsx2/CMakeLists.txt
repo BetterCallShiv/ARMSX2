@@ -255,6 +255,7 @@ set(pcsx2Headers
 	IopThread/OwnerAsserts.h
 	IopThread/SharedWord.h
 	LayeredSettingsInterface.h
+	LeaderboardEntries.h
 	PINE.h
 	PineWire.h
 	Mdec.h
@@ -937,17 +938,9 @@ if(USE_VULKAN)
 	)
 	# Frame generation ported from Eden (eden-emu PR #4263).
 	#
-	# Gated on ARMSX2_ENABLE_LSFG rather than on ARMSX2_HAVE_LSFG, and the difference matters:
 	# ARMSX2_ENABLE_LSFG arrives as a -D on the CMake command line from the Android gradle
-	# flavour, so it is in the cache before any subdirectory is processed. ARMSX2_HAVE_LSFG is
-	# set by 3rdparty/lsfg, which is added AFTER this file — testing it here would silently
-	# evaluate false and drop every source below, producing a build that succeeds with the
-	# feature missing. Desktop builds never define either, so they skip this entirely.
-	#
-	# Nothing here needs -fexceptions. The old lsfg-vk-android library reported failure by
-	# throwing, which cost GSLsfg.cpp a -fexceptions + no-PCH carve-out; the Eden port has zero
-	# throw sites and returns status enums, so the whole feature builds under the emulator's
-	# normal -fno-exceptions and GSLsfg.cpp is back on the PCH with everything else.
+	# flavours, so it is in the cache before any subdirectory is processed. Desktop builds never
+	# define it. There, tests/ctest/core compiles these files into its own test program.
 	if(ARMSX2_ENABLE_LSFG)
 		list(APPEND pcsx2GSSources
 			GS/Renderers/Vulkan/FrameGen/FrameGen.cpp
@@ -1622,10 +1615,12 @@ set(pcsx2arm64Sources
 	arm64/RecStubs.cpp
 	arm64/microVU-arm64.cpp
 	arm64/microVU_JumpTable-arm64.cpp
+	arm64/VuPackedAdd.cpp
 	arm64/vuaot/VuAotBackground.cpp
 	arm64/vuaot/VuAotDecode.cpp
 	arm64/vuaot/VuAotGraph.cpp
 	arm64/vuaot/VuAotIR.cpp
+	arm64/vuaot/VuAotKernels.cpp
 	arm64/vuaot/VuAotLower.cpp
 	arm64/vuaot/VuAotMvuTrace.cpp
 	arm64/vuaot/VuAotPipe.cpp
@@ -1655,11 +1650,13 @@ set(pcsx2arm64Headers
 	arm64/vuaot/microVU_VuAot-arm64.inl
 	arm64/microVU_Misc-arm64.h
 	arm64/VuFmacFlags-arm64.h
+	arm64/VuPackedAdd.h
 	arm64/microVU_JumpTable-arm64.h
 	arm64/vuaot/VuAotBackground.h
 	arm64/vuaot/VuAotDecode.h
 	arm64/vuaot/VuAotGraph.h
 	arm64/vuaot/VuAotIR.h
+	arm64/vuaot/VuAotKernels.h
 	arm64/vuaot/VuAotLive.h
 	arm64/vuaot/VuAotLower.h
 	arm64/vuaot/VuAotMvuTrace.h
@@ -1826,10 +1823,11 @@ if(ARMSX2_EMBED_RESOURCES OR ANDROID)
 	# GameIndex.yaml is 2.7 MB of YAML and worth every byte: without it no game
 	# gets its fixes, patches or memcard filters, and nothing says why.
 	set(ARMSX2_EMBEDDED_RESOURCE_FILES GameIndex.yaml)
-	# The app packs no copy of the mobile GameDB overlay; the core carries it.
+	# The app packs no copy of the mobile GameDB overlay or of the patches; the core carries them.
 	if(ANDROID)
 		list(APPEND ARMSX2_EMBEDDED_RESOURCE_FILES
-			"armsx2_overrides.yaml=${ARMSX2_REPO_ROOT}/bin/resources-overlay/armsx2_overrides.yaml")
+			"armsx2_overrides.yaml=${ARMSX2_REPO_ROOT}/bin/resources-overlay/armsx2_overrides.yaml"
+			"patches.zip=${ARMSX2_REPO_ROOT}/bin/resources-overlay/patches.zip")
 	endif()
 
 	# CONFIGURE_DEPENDS: a glob runs at configure time, so a shader added later
@@ -1842,7 +1840,7 @@ if(ARMSX2_EMBED_RESOURCES OR ANDROID)
 	endforeach()
 	list(SORT ARMSX2_EMBEDDED_RESOURCE_FILES)
 
-	# patches.zip is not in the tree - the Qt, macOS and Windows workflows
+	# Only Android and iOS have a patches.zip in the tree - the Qt, macOS and Windows workflows
 	# download it from the pcsx2_patches releases when they package. Fetch it
 	# here too, so a core built on its own still has the widescreen and
 	# no-interlacing patches its core options offer. Best effort: no network, no
@@ -1851,10 +1849,10 @@ if(ARMSX2_EMBED_RESOURCES OR ANDROID)
 	set(ARMSX2_PATCHES_ZIP "" CACHE FILEPATH
 		"A patches.zip to embed instead of downloading one")
 	set(ARMSX2_PATCHES_ZIP_URL
-		"https://github.com/isztldav/pcsx2_patches/releases/latest/download/patches.zip"
+		"https://github.com/PCSX2/pcsx2_patches/releases/latest/download/patches.zip"
 		CACHE STRING "Where to fetch patches.zip when none is given")
 
-	# Android packs patches.zip as an asset (src/main/assets/resources), so it is not fetched.
+	# Android embeds its own copy, above.
 	if(ARMSX2_EMBED_PATCHES AND NOT ANDROID)
 		if(ARMSX2_PATCHES_ZIP AND EXISTS "${ARMSX2_PATCHES_ZIP}")
 			set(_patches_zip "${ARMSX2_PATCHES_ZIP}")
@@ -2167,6 +2165,12 @@ endif()
 # pragma on clang; this covers GCC.
 if(NOT MSVC)
 	set_source_files_properties(GS/Renderers/HW/GSTextureUpscaler.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+endif()
+
+# The VU1 loops written by hand give microVU's results, and microVU rounds the product and the sum
+# of a multiply-add separately.
+if(NOT MSVC)
+	set_source_files_properties(arm64/vuaot/VuAotKernels.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 endif()
 if(COMMAND target_precompile_headers)
 	message("Using precompiled headers.")

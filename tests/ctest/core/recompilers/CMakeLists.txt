@@ -29,6 +29,7 @@ add_pcsx2_test(recompiler_tests
 	iop_load_fastpath_tests.cpp
 	iop_cycle_accounting_tests.cpp
 	iop_frame_tests.cpp
+	iop_gte_tests.cpp
 	iop_jump_tests.cpp
 	iop_jump_target_tests.cpp
 	rec_error_exit_tests.cpp
@@ -40,6 +41,7 @@ add_pcsx2_test(recompiler_tests
 	iop_regalloc_pressure_tests.cpp
 	iop_multiblock_tests.cpp
 	iop_smc_tests.cpp
+	iop_smc_device_tests.cpp
 	iop_cop0_exception_tests.cpp
 	iop_irx_hle_tests.cpp
 	arm64_baseblocks_link_tests.cpp
@@ -122,6 +124,7 @@ add_pcsx2_test(recompiler_tests
 	ee_vu0_cop2_sub_mul_clamp_tests.cpp
 	ee_vu0_cop2_madda_bc_tests.cpp
 	ee_vu0_cop2_extra_clamp_tests.cpp
+	ee_vu0_cop2_emit_listing_tests.cpp
 	vu0_harness_validation_tests.cpp
 	vu0_alu_upper_tests.cpp
 	vu0_alu_lower_tests.cpp
@@ -198,6 +201,8 @@ add_pcsx2_test(recompiler_tests
 	vuaot_live_tests.cpp
 	vuaot_bodies_tests.cpp
 	vuaot_lowering_tests.cpp
+	vuaot_kernels_tests.cpp
+	vu1_loop_tests.cpp
 	mvu_ebit_condbranch_status_tests.cpp
 	mvu_options_sentinel_tests.cpp
 	mvu_model_stub_tests.cpp
@@ -234,6 +239,8 @@ add_pcsx2_test(recompiler_tests
 	ee_lsu_console_conformance_tests.cpp
 	vu0_macro_console_conformance_tests.cpp
 	vu0_macro_fmac_range_console_tests.cpp
+	vu0_macro_range_level_console_tests.cpp
+	vu0_macro_range_level_consumer_tests.cpp
 	vu0_macro_fmac_underflow_console_tests.cpp
 	vu0_macro_guard_mask_console_tests.cpp
 	vu_madd_contract_console_tests.cpp
@@ -255,8 +262,17 @@ add_pcsx2_test(recompiler_tests
 	vu_micro_fmac_uo_tests.cpp
 	vu_micro_guard_mask_console_tests.cpp
 	vu_micro_fmac_console_tests.cpp
+	vu_op_wlane_console_tests.cpp
+	vu_passthrough_tests.cpp
+	vu_operand_magnitude_tests.cpp
 	vu_mul_deficit_tests.cpp
+	vu_packed_add_tests.cpp
+	vm_reset_tests.cpp
 )
+
+# The reset tests open the GS thread with the null renderer, which loads its fonts from the source tree.
+set_source_files_properties(vm_reset_tests.cpp PROPERTIES COMPILE_DEFINITIONS
+	"ARMSX2_SOURCE_RESOURCES=\"${CMAKE_SOURCE_DIR}/bin/resources\"")
 
 if(ENABLE_PINE_DEBUGGER)
 	target_sources(recompiler_tests PRIVATE

@@ -35,13 +35,15 @@ class Error;
 //   The setting [MemoryCards] AutoBackup (AutoBackupDefault()) turns this off. A reopen of a running
 //   game (the memory card folder or a card changed in the settings, which runs under the settings
 //   lock) takes no snapshot: hashing and compressing both cards there would stall the CPU thread.
-//   By hand, with Store::BackUp() or BackUpNow(), and before every restore.
+//   By hand, with Store::BackUp() or BackUpNow(), and before a card is replaced, by a restore or by
+//   anything else (Store::BackUpBeforeReplacing).
 //
 // Which snapshots are kept (Store::Prune, run after every automatic or manual snapshot): the
-// newest 3; plus the newest of each of the next 4 distinct local calendar days; plus the newest
-// healthy one however old. The last rule is what makes the history safe: a card that breaks is
-// never snapshotted, and the last good copy is never pruned however many times the game is
-// launched.
+// newest 3; plus the newest 3 whose contents no older snapshot has (restoring several backups in a
+// row adds copies of those); plus the newest of each of the next 4 distinct local calendar days;
+// plus the newest healthy one however old. The last rule is what makes the history safe: a card
+// that breaks is never snapshotted, and the last good copy is never pruned however many times the
+// game is launched.
 //
 // What "verify" can and cannot see: a card passes if its header says it is a formatted PS2 or PS1
 // card and it is at least 128 KiB, or, for a folder card, it contains _pcsx2_superblock. It cannot
@@ -68,8 +70,8 @@ namespace MemcardBackup
 		/// Declared by the Android app, never taken by it.
 		Save,
 		Manual,
-		/// The card as it was before a restore replaced it. May be unhealthy: it is taken
-		/// precisely because the card may be broken.
+		/// The card as it was before a restore, or a caller of Store::BackUpBeforeReplacing(),
+		/// replaced it. May be unhealthy: it is taken precisely because the card may be broken.
 		PreRestore,
 	};
 
@@ -164,6 +166,10 @@ namespace MemcardBackup
 		/// verify, because there is nothing worth saving in it and a history slot to lose. Prunes.
 		std::optional<Snapshot> BackUpNow(const std::string& card, const std::string& game, std::string* error = nullptr);
 
+		/// Makes sure the backups hold the card as it is now, readable or not, because the caller is
+		/// about to replace it. True if they do, also when the newest snapshot already did.
+		bool BackUpBeforeReplacing(const std::string& card);
+
 		void Prune(const std::string& card);
 
 		/// Puts `snapshot` back over the live card. The card must not be open: the VM must not be
@@ -178,7 +184,13 @@ namespace MemcardBackup
 		/// card lists never show them.
 		Outcome Restore(const Snapshot& snapshot);
 
+		/// The second half of Restore() for a card that was unpacked elsewhere: snapshots the live card
+		/// `card`, then swaps in the one at `staging`, which must verify and be on the same file system.
+		/// `in_use` is asked last, because the snapshot takes long enough for a game to start.
+		Outcome Replace(const std::string& card, const std::string& staging, const std::function<bool()>& in_use);
+
 	private:
+		Outcome ReplaceLocked(const std::string& card, const std::string& staging, const std::function<bool()>& in_use = {});
 		std::string BackupDirFor(const std::string& card) const;
 		std::optional<Snapshot> WriteSnapshot(const std::string& card, Reason reason, const std::string& game,
 			bool healthy, const std::string& hash, std::string* error);
@@ -269,11 +281,10 @@ namespace MemcardBackup
 		const std::string& game, bool allow_prompt, const RestorePromptHandler& handler);
 
 	/// The default of [MemoryCards] AutoBackup: off on Android (the app takes its own snapshots) and
-	/// on libretro and iOS (no screen that lists backups or asks whether to restore one), on
-	/// everywhere else.
-	constexpr bool AutoBackupDefaultFor(bool android, bool libretro, bool ios)
+	/// on libretro (no screen that lists backups or asks whether to restore one), on everywhere else.
+	constexpr bool AutoBackupDefaultFor(bool android, bool libretro)
 	{
-		return !(android || libretro || ios);
+		return !(android || libretro);
 	}
 
 	/// AutoBackupDefaultFor() for this build. Pcsx2Config sets EmuConfig.McdAutoBackup from it.
@@ -283,6 +294,10 @@ namespace MemcardBackup
 	/// it follows the per-game and base settings like any other core setting and is safe to call
 	/// with the settings lock held.
 	bool IsAutoBackupEnabled();
+
+	/// Waits until a restore or a backup that is running has finished. FileMcd_Reopen calls this before it looks at
+	/// the cards. While the VM exists, no UI starts another: RestoreSnapshot() and BackUpCardNow() refuse.
+	void WaitForRestore();
 
 	/// Called by FileMcd_Reopen with the cards closed. While the VM is starting, snapshots the slot 1
 	/// and 2 cards (see above) and offers to restore an unreadable one; at any other time it does

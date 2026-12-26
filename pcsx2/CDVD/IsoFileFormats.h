@@ -62,6 +62,8 @@ public:
 	isoType GetType() const noexcept { return m_type; }
 	uint GetBlockCount() const noexcept { return m_blocks; }
 	int GetBlockOffset() const  noexcept { return m_blockofs; }
+	/// The bytes of the image before its first sector.
+	int GetDataOffset() const noexcept { return m_offset; }
 	u32 GetBlockSize() const noexcept { return m_blocksize; }
 
 	const std::string& GetFilename() const
@@ -93,6 +95,10 @@ protected:
 	bool tryIsoType(u32 size, u32 offset, u32 blockofs);
 	void FindParts();
 };
+
+/// The sector where the second layer of a dual-layer disc starts. -1 when there is none, -2 when a sector that would tell
+/// cannot be read.
+s32 SearchLayer1Start(InputIsoFile& image);
 
 class OutputIsoFile final
 {

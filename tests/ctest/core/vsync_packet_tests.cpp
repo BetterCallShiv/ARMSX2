@@ -2,13 +2,15 @@
 // SPDX-License-Identifier: GPL-3.0+
 
 // The vsync packet waits for the first thing the EE sends the GS after the vblank starts, so that it carries the
-// display registers the game sets in its vblank handler. On the real GS thread, with the null renderer.
+// display registers the game sets in its vblank handler. And the calls any thread posts to the GS thread, and what the EE
+// reads back without a wait for it. On the real GS thread, with the null renderer.
 
 #include "Common.h"
 #include "Config.h"
 #include "Counters.h"
 #include "GS.h"
 #include "GS/GSFieldShow.h"
+#include "GS/GSPerfMon.h"
 #include "GS/GSState.h"
 #include "GS/Renderers/Common/GSRenderer.h"
 #include "Gif_Unit.h"
@@ -16,16 +18,21 @@
 #include "IPU/IPU.h"
 #include "MTGS.h"
 #include "PerformanceMetrics.h"
+#include "StubHostTasks.h"
 #include "VMManager.h"
+#include "Vif.h"
+#include "Vif_Dma.h"
 
 #include <gtest/gtest.h>
 
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace
 {
@@ -133,6 +140,90 @@ TEST_F(VsyncPacket, APostedCallPassesItBy)
 	SendData();
 	MTGS::WaitGS(false);
 	EXPECT_EQ(ShownBuffers().first, 0x80u);
+}
+
+// In the asynchronous mode the EE does not wait for the GS thread. It reads a copy of GS memory, never the memory that the
+// GS thread writes meanwhile.
+TEST_F(VsyncPacket, AnAsynchronousDownloadReadsTheCopyOfGsMemory)
+{
+	const auto saved = EmuConfig.GS;
+	const vifStruct saved_vif = vif1;
+	for (const bool reopen : {false, true})
+	{
+		SCOPED_TRACE(reopen ? "the GS opens in the mode" : "the mode is switched on");
+		EmuConfig.GS.HWDownloadMode = reopen ? GSHardwareDownloadMode::Asynchronous : GSHardwareDownloadMode::Enabled;
+		MTGS::WaitForClose();
+		ASSERT_TRUE(MTGS::WaitForOpen());
+		MTGS::ResetGS(true);
+		if (!reopen)
+		{
+			// Twice: the second time the copy is there already.
+			for (const auto mode : {GSHardwareDownloadMode::Asynchronous, GSHardwareDownloadMode::Enabled, GSHardwareDownloadMode::Asynchronous})
+			{
+				EmuConfig.GS.HWDownloadMode = mode;
+				MTGS::ApplySettings();
+			}
+		}
+		// No upload and no download, so the copy keeps its zeros.
+		MTGS::RunOnGSThread([]() { std::memset(g_gs_renderer->m_mem.m_vm8, 0x55, 0x2000); });
+		MTGS::WaitGS(false);
+
+		vif1.BITBLTBUF._u64 = 1ull << 16; // SBP 0, SBW 1, PSMCT32
+		vif1.TRXPOS._u64 = 0;
+		vif1.TRXREG._u64 = 8 | (2ull << 32); // 8 x 2 pixels
+		alignas(16) u32 pixels[16];
+		std::memset(pixels, 0xAA, sizeof(pixels));
+		MTGS::InitAndReadFIFO(reinterpret_cast<u8*>(pixels), 4);
+		MTGS::WaitGS(false);
+		for (const u32 pixel : pixels)
+			EXPECT_EQ(pixel, 0u);
+	}
+	vif1 = saved_vif;
+	EmuConfig.GS = saved;
+}
+
+// GS multi-threading is off only where the EE reads the memory that the back thread writes. The software renderer never does
+// that: its downloads wait for the GS thread, also when the settings name a hardware renderer.
+TEST_F(VsyncPacket, TheSplitIsOffOnlyWhereTheEEReadsLiveGsMemory)
+{
+	const auto saved = EmuConfig.GS;
+	EmuConfig.GS.BackThread = true;
+	const auto split_with = [](GSRendererType settings, GSHardwareDownloadMode mode, bool switch_to_software) {
+		EmuConfig.GS.Renderer = settings;
+		EmuConfig.GS.HWDownloadMode = mode;
+		MTGS::WaitForClose();
+		EXPECT_TRUE(MTGS::WaitForOpen());
+		if (switch_to_software)
+			MTGS::SetSoftwareRendering(true, EmuConfig.GS.InterlaceMode, false);
+		MTGS::WaitGS(false);
+		EXPECT_EQ(GSIsHardwareRenderer(), !switch_to_software);
+		return static_cast<bool>(g_gs_front);
+	};
+	EXPECT_TRUE(split_with(GSRendererType::NullHW, GSHardwareDownloadMode::Asynchronous, true));
+	EXPECT_TRUE(split_with(GSRendererType::NullHW, GSHardwareDownloadMode::Unsynchronized, true));
+	EXPECT_TRUE(split_with(GSRendererType::Null, GSHardwareDownloadMode::Asynchronous, false));
+	EXPECT_FALSE(split_with(GSRendererType::Null, GSHardwareDownloadMode::Unsynchronized, false));
+	EmuConfig.GS = saved;
+}
+
+// Where it was stopped for the downloads it is not reported as on, and it starts when the downloads change.
+TEST_F(VsyncPacket, TheSplitStartsOnceTheEENoLongerReadsLiveGsMemory)
+{
+	const auto saved = EmuConfig.GS;
+	EmuConfig.GS.BackThread = true;
+	EmuConfig.GS.HWDownloadMode = GSHardwareDownloadMode::Unsynchronized;
+	MTGS::WaitForClose();
+	ASSERT_TRUE(MTGS::WaitForOpen());
+	MTGS::WaitGS(false);
+	EXPECT_FALSE(g_gs_front);
+	EXPECT_FALSE(GSConfig.BackThreadResolved);
+
+	EmuConfig.GS.HWDownloadMode = GSHardwareDownloadMode::Enabled;
+	MTGS::ApplySettings();
+	MTGS::WaitGS(false);
+	EXPECT_TRUE(g_gs_front);
+	EXPECT_TRUE(GSConfig.BackThreadResolved);
+	EmuConfig.GS = saved;
 }
 
 #ifdef PCSX2_RECOMPILER_TESTS
@@ -467,6 +558,35 @@ TEST_F(VsyncPacket, TheVblankEndReachesTheFieldBeforeItsCommand)
 	EXPECT_EQ(ShownBuffers(), std::make_pair(0x80u, 0x80u));
 }
 
+// A game that does not wait for the vblank draws a picture and swaps inside it. The GS thread is behind the EE: the
+// field keeps the buffer of its packet until the picture is drawn, and has the new one from there on, before the command.
+TEST_F(VsyncPacket, TheVblankEndWaitsForTheDataBeforeTheSwap)
+{
+	const auto shown = []() { return g_gs_renderer->m_regs->DISP[0].DISPFB.FBP; };
+	std::atomic<bool> gate{false};
+	MTGS::RunOnGSThread([&gate]() {
+		while (!gate.load(std::memory_order_acquire))
+			std::this_thread::yield();
+	});
+	gsPostVsyncStart();
+	SendData();
+	u32 half_drawn = 0, drawn = 0, next = 0;
+	MTGS::RunOnGSThread([&]() { half_drawn = shown(); });
+	SendData();
+	MTGS::RunOnGSThread([&]() { drawn = shown(); });
+	Write(GS_DISPFB1, 0x80);
+	Write(GS_DISPFB2, 0x80);
+	SendData(); // the start of the picture after it
+	MTGS::RunOnGSThread([&]() { next = shown(); });
+	gsVblankEnd();
+	gate.store(true, std::memory_order_release);
+	MTGS::WaitGS(false);
+	EXPECT_EQ(half_drawn, 0x10u);
+	EXPECT_EQ(drawn, 0x80u);
+	EXPECT_EQ(next, 0x80u);
+	EXPECT_EQ(ShownBuffers(), std::make_pair(0x80u, 0x80u));
+}
+
 #ifdef PCSX2_RECOMPILER_TESTS
 // A handler that sends its data and then writes PMODE: the field has a register write, as with the write before the data,
 // once, and the next field has none.
@@ -536,6 +656,63 @@ TEST_F(VsyncPacket, AGSThreadAFieldBehindTakesEachVblankEndBeforeItsCommand)
 	MTGS::WaitGS(false);
 	EXPECT_EQ(seen[0], 0x80u);
 	EXPECT_EQ(seen[1], 0x100u);
+}
+
+// Duplicate skipping keeps the fields with a new picture, and every fourth field of a picture that stays. Frame Skip N
+// presents one in every N + 1 of those, whatever the game's frame rate and whichever field it starts on.
+TEST_F(VsyncPacket, FrameSkipCountsOnlyTheFieldsDuplicateSkippingKeeps)
+{
+	const u64 display = (2559ull << 32) | (447ull << 44) | (3ull << 23);
+	gsWrite64_page_00(GS_DISPLAY1, display);
+	gsWrite64_page_00(GS_DISPLAY2, display);
+	MTGS::RunOnGSThread([]() { GSConfig.SkipDuplicateFrames = true; });
+
+	u32 shown = 0;
+	const auto run_field = [&shown](bool new_picture) {
+		if (new_picture)
+		{
+			shown ^= 140;
+			Write(GS_DISPFB1, (10 << 9) | shown); // 640 pixels wide, 32 bits
+			Write(GS_DISPFB2, (10 << 9) | shown);
+		}
+		MTGS::PostVsyncStart(false);
+	};
+
+	// A field is told from a repeat once the statistics have seen the game swap buffers, which takes half a second.
+	const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+	while (PerformanceMetrics::GetInternalFPSMethod() != PerformanceMetrics::InternalFPSMethod::GSPrivilegedRegister)
+	{
+		ASSERT_LT(std::chrono::steady_clock::now(), give_up);
+		run_field(true);
+		MTGS::WaitGS(false);
+		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	}
+
+	constexpr int kept = 60; // whole rounds of every setting
+	constexpr int stays = 0;
+	for (const int fields_a_picture : {1, 2, 3, 4, stays})
+	{
+		const int period = (fields_a_picture == stays) ? 4 : fields_a_picture;
+		const auto run_fields = [&](int first, int count) {
+			for (int i = first; i < first + count; i++)
+				run_field(i == 0 || (fields_a_picture != stays && i % fields_a_picture == 0));
+			MTGS::WaitGS(false);
+		};
+		for (int frame_skip = 0; frame_skip <= 5; frame_skip++)
+		{
+			for (int before = 1; before <= period; before++)
+			{
+				GSSetManualFrameSkip(0);
+				run_fields(0, before);
+				GSSetManualFrameSkip(frame_skip);
+				const int start = g_perfmon.GetFrame(); // counts presents
+				run_fields(before, kept * period);
+				EXPECT_EQ(g_perfmon.GetFrame() - start, kept / (frame_skip + 1))
+					<< fields_a_picture << " fields a picture, Frame Skip " << frame_skip << " set after " << before;
+			}
+		}
+	}
+	GSSetManualFrameSkip(0);
 }
 
 TEST_F(VsyncPacket, ReportsARegisterWriteOnce)
@@ -857,3 +1034,141 @@ TEST_F(VsyncPacket, TheQueueIsAsDeepAsItWas)
 		EXPECT_EQ(MTGS::GetCurrentVsyncQueueSize(), 0);
 	}
 }
+
+#ifdef PCSX2_RECOMPILER_TESTS
+namespace
+{
+	// The test's own thread is the CPU thread here. A task another thread hands it waits for RunCpuThreadTasks().
+	class PostedCall : public VsyncPacket
+	{
+	protected:
+		void SetUp() override
+		{
+			VsyncPacket::SetUp();
+			StubHost::TakeCpuThreadTasks();
+			VMManager::Internal::SetCPUThreadForTests(true);
+		}
+
+		void TearDown() override
+		{
+			VMManager::Internal::SetCPUThreadForTests(false);
+			StubHost::TakeCpuThreadTasks();
+			VsyncPacket::TearDown();
+		}
+
+		static void RunCpuThreadTasks()
+		{
+			for (const StubHost::CpuThreadTask& task : StubHost::TakeCpuThreadTasks())
+			{
+				EXPECT_FALSE(task.block) << "the thread that posted would wait for the CPU thread";
+				task.function();
+			}
+		}
+	};
+} // namespace
+
+// Workers post while the CPU thread fills the ring with game data and calls of its own.
+TEST_F(PostedCall, FromOtherThreadsAllArriveInOrder)
+{
+	constexpr int THREADS = 3;
+	constexpr int CALLS = 2000;
+	const int unread_before = gifUnit.gifPath[GIF_PATH_3].readAmount.load();
+	// Written on the GS thread.
+	int arrived[THREADS] = {};
+	int out_of_order = 0;
+	int own = 0;
+
+	std::atomic<int> posting{THREADS};
+	std::vector<std::thread> workers;
+	for (int thread = 0; thread < THREADS; thread++)
+	{
+		workers.emplace_back([&, thread]() {
+			for (int i = 0; i < CALLS; i++)
+			{
+				MTGS::RunOnGSThread([&, thread, i]() {
+					out_of_order += (arrived[thread] != i);
+					arrived[thread]++;
+				});
+			}
+			posting.fetch_sub(1);
+		});
+	}
+
+	int own_posted = 0;
+	while (posting.load() != 0)
+	{
+		SendData();
+		MTGS::RunOnGSThread([&own]() { own++; });
+		own_posted++;
+		RunCpuThreadTasks();
+	}
+	for (std::thread& worker : workers)
+		worker.join();
+	RunCpuThreadTasks();
+	MTGS::WaitGS(false);
+
+	for (const int count : arrived)
+		EXPECT_EQ(count, CALLS);
+	EXPECT_EQ(out_of_order, 0);
+	EXPECT_EQ(own, own_posted);
+	EXPECT_EQ(gifUnit.gifPath[GIF_PATH_3].readAmount.load(), unread_before);
+}
+
+// A page posts what has to wait until it is no longer being drawn.
+TEST_F(PostedCall, FromTheGSThreadRunsAfterTheCallThatPostedIt)
+{
+	bool posting = false;
+	bool ran = false;
+	bool ran_inside = false;
+	u32 moved = 0;
+	MTGS::RunOnGSThread([&]() {
+		posting = true;
+		const u32 before = MTGS::WritePositionForTest();
+		MTGS::RunOnGSThread([&]() {
+			ran = true;
+			ran_inside = posting;
+		});
+		moved = MTGS::WritePositionForTest() - before;
+		posting = false;
+	});
+	MTGS::WaitGS(false);
+	EXPECT_EQ(moved, 0u) << "the GS thread wrote to the ring";
+	EXPECT_FALSE(ran);
+
+	RunCpuThreadTasks();
+	MTGS::WaitGS(false);
+	EXPECT_TRUE(ran);
+	EXPECT_FALSE(ran_inside);
+}
+
+TEST_F(PostedCall, FromAnotherThreadIsDroppedOnceTheGSIsClosed)
+{
+	const auto held = std::make_shared<int>();
+	bool ran = false;
+	const auto post = [&]() {
+		std::thread([&]() { MTGS::RunOnGSThread([&ran, held]() { ran = true; }); }).join();
+	};
+	post(); // the CPU thread closes the GS before it gets to this one
+	MTGS::WaitForClose();
+	post();
+	RunCpuThreadTasks();
+	EXPECT_EQ(held.use_count(), 1);
+
+	ASSERT_TRUE(MTGS::WaitForOpen());
+	MTGS::WaitGS(false);
+	EXPECT_FALSE(ran);
+}
+
+// The CPU thread's own calls go into the ring at once, and wait there for the GS to open.
+TEST_F(PostedCall, FromTheCpuThreadWaitsForTheGSToOpen)
+{
+	MTGS::WaitForClose();
+	bool ran = false;
+	MTGS::RunOnGSThread([&ran]() { ran = true; });
+	EXPECT_TRUE(StubHost::TakeCpuThreadTasks().empty());
+
+	ASSERT_TRUE(MTGS::WaitForOpen());
+	MTGS::WaitGS(false);
+	EXPECT_TRUE(ran);
+}
+#endif

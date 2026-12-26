@@ -1036,6 +1036,30 @@ __ri void eBitWarning(mV)
 	incPC(-2);
 }
 
+// Whether the block compiler gives packed adds the PS2's adder. At clamp mode
+// 4 every add has it. Under IbitHack the limit's constant is read from micro
+// memory when the block runs, so it cannot decide what is compiled.
+static __fi bool mVUwantPackedAdds(mV)
+{
+	return !CHECK_VU_EXACT(mVU.index) && !EmuConfig.Gamefixes.IbitHack;
+}
+
+// Marks the block's packed adds and sets packLimit for its successors
+// (VuPackedAdd.h).
+static void mVUfindPackedAdds(mV, u32 startPC, u32 pairs)
+{
+	mVUregs.packLimit = 0;
+	if (!mVUwantPackedAdds(mVU))
+		return;
+	if (mVU.compileDepth == 1)
+		mVU.packedAdds.Reset();
+	const u32 memPairs = mVU.microMemSize / 8;
+	mVUregs.packLimit = mVU.packedAdds.Find({reinterpret_cast<const u32*>(mVU.regs().Micro), memPairs, startPC / 8, pairs,
+		mVUpBlock->pState.blockType != 0, mVUpBlock->pState.packLimit != 0, mVU.chunk.readMark});
+	for (const u32 i : mVU.packedAdds.Adds())
+		mVU.prog.IRinfo.info[(startPC / 8 + i) & (memPairs - 1)].uOp.packedAdd = true;
+}
+
 void mVUdebugPrintBlocks(mV, bool isEndPC) {}
 
 // Hands this block's first-pass decisions to vu-aot: its validator (pcsx2-vurunner
@@ -1073,6 +1097,7 @@ static void mVUbuildBlockTrace(microVU& mVU, u32 startPC, vuaot::MvuBlockTrace& 
 		x.mFlag = {o.mFlag.doFlag, o.mFlag.doNonSticky, o.mFlag.write, o.mFlag.lastWrite, o.mFlag.read};
 		x.cFlag = {o.cFlag.doFlag, o.cFlag.doNonSticky, o.cFlag.write, o.cFlag.lastWrite, o.cFlag.read};
 		x.eBit = o.uOp.eBit; x.iBit = o.uOp.iBit; x.mBit = o.uOp.mBit; x.tBit = o.uOp.tBit; x.dBit = o.uOp.dBit;
+		x.packedAdd = o.uOp.packedAdd;
 		x.uVFwrite = vf(o.uOp.VF_write); x.uVFread0 = vf(o.uOp.VF_read[0]); x.uVFread1 = vf(o.uOp.VF_read[1]);
 		x.lVFwrite = vf(o.lOp.VF_write); x.lVFread0 = vf(o.lOp.VF_read[0]); x.lVFread1 = vf(o.lOp.VF_read[1]);
 		x.VIwriteReg = o.lOp.VI_write.reg; x.VIwriteUsed = o.lOp.VI_write.used;
@@ -1254,6 +1279,65 @@ static void* vuAotBailTarget(u32 vu, u64* pair, u32 pairOff, void* program)
 	return v;
 }
 
+//------------------------------------------------------------------
+// Hand-written loops (vuaot/VuAotKernels.h)
+//------------------------------------------------------------------
+
+// Whether the block at `startPC` starts a loop that has a routine. The words
+// that decide it are on both sides of the block, and join the program's ranges
+// and the chunk's read set.
+static bool mVUfindLoop(microVU& mVU, u32 startPC, u32 guestPairs, vuaot::kernels::LoopEntry& loop)
+{
+	if (!isVU1 || !mVUvuAotLoopsOn())
+		return false;
+	vuaot::kernels::PairRange read;
+	const bool found = vuaot::kernels::FindLoop(reinterpret_cast<const u32*>(mVU.regs().Micro), mVU.microMemSize / 8,
+		startPC / 8, guestPairs, loop, read);
+	if (read.end)
+	{
+		vuAotAddRange(1, read.first * 8, (read.end - 1) * 8);
+		std::fill(mVU.chunk.readMark + read.first * 2, mVU.chunk.readMark + read.end * 2, u8{1});
+	}
+	return found;
+}
+
+// What has to be left of the cycle budget when the loop is done: enough that
+// no pass, compiled or skipped, is where the program stops.
+static s32 mVUloopReserve(const vuaot::kernels::LoopEntry& loop, u32 blockCycles)
+{
+	return static_cast<s32>(std::max(blockCycles, loop.passCycles)) + 1;
+}
+
+// Called by generated code: takes the loop further in VU1's boundary state. The
+// caller has saved qmmPQ in its place in neonBackup and loads it again after.
+static void mVUrunLoop(u32 argument, s32 reserve)
+{
+	microVU& mVU = microVU1;
+	mVU.cycles -= vuaot::kernels::Run(argument, mVU.regs(), mVU.cycles - reserve,
+		reinterpret_cast<float*>(&mVU.neonBackup[qmmPQ.GetCode()][0]));
+}
+
+// Emits the call of a loop's routine, in front of the cycle test of the block
+// that starts the loop. All state is in memory there but qmmPQ, and the block
+// loads the clamp bounds itself. A short visit pays the first three
+// instructions.
+static void mVUemitLoopCall(microVU& mVU, const vuaot::kernels::LoopEntry& loop, u32 argument)
+{
+	a64::Label skip;
+	armAsm->Ldrh(a64::w9, mVUstateMem(offsetof(VURegs, VI) + loop.viCount * sizeof(REG_VI)));
+	armAsm->Cmp(a64::w9, loop.minPasses);
+	armAsm->B(&skip, a64::lo);
+	armAsm->Str(qmmPQ, mVUneonBackupMem(qmmPQ.GetCode()));
+	armAsm->Mov(a64::w0, argument);
+	armAsm->Mov(a64::w1, mVUloopReserve(loop, mVUcycles));
+	armEmitCall(reinterpret_cast<const void*>(&mVUrunLoop));
+	armAsm->Ldr(qmmPQ, mVUneonBackupMem(qmmPQ.GetCode()));
+	armAsm->Bind(&skip);
+
+	mVU.chunk.droppedSticky = true;
+	mVUvuAotOnBodyPlaced(mVU, true);
+}
+
 static vuaot::MvuEmitEnv mVUbuildEmitEnv(microVU& mVU)
 {
 	vuaot::MvuEmitEnv e;
@@ -1274,6 +1358,7 @@ static vuaot::MvuEmitEnv mVUbuildEmitEnv(microVU& mVU)
 	e.softwareFlush = mVUneedsSoftwareFlush(mVU);
 	e.xgkickHack = CHECK_XGKICKHACK;
 	e.ibitHack = EmuConfig.Gamefixes.IbitHack;
+	e.packedAdds = mVUwantPackedAdds(mVU);
 	e.overflowHack = CHECK_VUOVERFLOWHACK;
 	e.addSubHack = CHECK_VUADDSUBHACK;
 	e.flagHack = mVUsFlagHack;
@@ -1302,6 +1387,7 @@ static vuaot::MvuEmitEnv mVUbuildEmitEnv(microVU& mVU)
 	e.emitJumpTail = &vuAotEmitJumpTail;
 	e.bailTarget = &vuAotBailTarget;
 	e.vuMemPinned = !mVU.cop2;
+	e.runLoop = (isVU1 && mVUvuAotLoopsOn()) ? &mVUrunLoop : nullptr;
 	return e;
 }
 
@@ -1531,6 +1617,7 @@ void* mVUcompile(microVU& mVU, u32 startPC, uptr pState)
 	if (startPC + guestPairs * 8 > mVU.microMemSize)
 		mVU.chunk.wrapped = true;
 
+	mVUfindPackedAdds(mVU, startPC, guestPairs);
 	mVUregs.vi15 = 0;
 	mVUregs.vi15v = 0;
 	mVUsetFlags(mVU, mFC);
@@ -1574,8 +1661,17 @@ void* mVUcompile(microVU& mVU, u32 startPC, uptr pState)
 	if (mVUrootRelative(mVU))
 	{
 		mVUemitRootStub(mVU);
+		u8* const afterStub = armGetCurrentCodePointer();
+		if (vuaot::kernels::LoopEntry loop; mVUfindLoop(mVU, startPC, guestPairs, loop))
+		{
+			const microRegInfo& key = compiledBlock->pState;
+			const s32 argument = vuaot::kernels::RunArgument(loop,
+				{key.q, key.p, key.xgkick, key.packLimit || !mVU.packedAdds.Adds().empty()});
+			if (argument >= 0)
+				mVUemitLoopCall(mVU, loop, static_cast<u32>(argument));
+		}
 		if (compiledBlock->hostEntry == thisPtr)
-			mVU.chunk.blocks.push_back({compiledBlock, thisPtr, startPC, armGetCurrentCodePointer()});
+			mVU.chunk.blocks.push_back({compiledBlock, thisPtr, startPC, afterStub, armGetCurrentCodePointer()});
 		else
 			mVU.chunk.unstorable = true; // the block keeps an entry that is not this code
 		blockSlot = mVUchunkAddSlot(mVU, compiledBlock, nullptr, 0, nullptr);

@@ -101,8 +101,8 @@ namespace
 				buf.insert(buf.end(), m_verts.begin(), m_verts.end());
 			}
 
-			gs.Transfer<0>(reinterpret_cast<const u8*>(buf.data()), static_cast<u32>(buf.size()));
-			gs.FlushPrim();
+			gs.Transfer<3>(reinterpret_cast<const u8*>(buf.data()), static_cast<u32>(buf.size()));
+			gs.FlushPrim(GS_INVALID);
 		}
 
 	private:

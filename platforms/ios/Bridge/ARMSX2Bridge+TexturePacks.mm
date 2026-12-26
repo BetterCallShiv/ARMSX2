@@ -51,12 +51,7 @@
 + (void)reloadTextureReplacements {
     if (!MTGS::IsOpen())
         return;
-    Host::RunOnGSThread([]() {
-        if (!g_gs_renderer)
-            return;
-        GSTextureReplacements::ReloadReplacementMap();
-        g_gs_renderer->PurgeTextureCache(true, false, true);
-    });
+    Host::RunOnGSThread(&GSTextureReplacements::ReloadPack);
 }
 
 static NSString* ARMSX2FailTexturePack(NSError** error, NSString* message)
@@ -109,7 +104,8 @@ static NSString* ARMSX2UnpackTextureZip(NSURL* archiveURL, NSURL* staging, unsig
             return [NSString stringWithFormat:@"%@ contains an unsafe entry: %s", name, stat.name];
         if (!serial)
             serial = TexturePackPaths::SerialFolderIn(stat.name);
-        if (entry.kind != TexturePackPaths::Kind::Texture)
+        // A name that is not UTF-8 has no NSString, and no texture a game asks for has one.
+        if (entry.kind != TexturePackPaths::Kind::Texture || ![NSString stringWithUTF8String:entry.path.c_str()])
             continue;
         if ((stat.valid & ZIP_STAT_SIZE) && stat.size > kMaxTextureBytes)
             return [NSString stringWithFormat:@"%s in %@ is too large to be a texture.", stat.name, name];
@@ -194,7 +190,7 @@ static NSString* ARMSX2UnpackTextureTarZstd(NSURL* archiveURL, NSURL* staging, u
                 serial = TexturePackPaths::SerialFolderIn(entry_name);
 
             std::FILE* file = nullptr;
-            if (entry.kind == TexturePackPaths::Kind::Texture) {
+            if (entry.kind == TexturePackPaths::Kind::Texture && [NSString stringWithUTF8String:entry.path.c_str()]) {
                 if (size > kMaxTextureBytes || !destinations.insert(TexturePackPaths::Lower(entry.path)).second) {
                     error = "it holds an oversized or repeated file: " + entry.path;
                     return false;
@@ -284,6 +280,13 @@ static NSString* ARMSX2UnpackTextureTarZstd(NSURL* archiveURL, NSURL* staging, u
     [manager removeItemAtURL:staging error:nil];
     if (!moved)
         return ARMSX2FailTexturePack(error, [NSString stringWithFormat:@"Could not install %@: %@", name, moveError.localizedDescription]);
+
+    // TexturePackLibrary turns this into the pack's own file list, so uninstalling takes nothing else.
+    std::string installed;
+    for (const std::string& path : paths)
+        installed += path + "\n";
+    [[NSData dataWithBytes:installed.data() length:installed.size()]
+        writeToURL:[target URLByAppendingPathComponent:@".armsx2-installed"] atomically:YES];
     return @(serial->c_str());
 }
 

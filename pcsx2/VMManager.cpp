@@ -96,10 +96,14 @@
 #include "discord_rpc.h"
 #include "fmt/format.h"
 
+#include <algorithm>
 #include <atomic>
 #include <bit>
+#include <condition_variable>
+#include <list>
 #include <mutex>
 #include <sstream>
+#include <thread>
 #include <common/RedtapeWilCom.h>
 
 #if defined(__linux__)
@@ -115,11 +119,11 @@
 #include <unistd.h>
 #endif
 
+#include "GS/PanelClock.h"
+#include "GS/PanelRecord.h"
 #include "GS/PanelSync.h"
 #include "GS/PanelWorkClock.h"
 #ifdef __ANDROID__
-#include "GS/PanelClock.h"
-#include "GS/PanelRecord.h"
 #include <android/api-level.h>
 #include <android/choreographer.h>
 #include <android/looper.h>
@@ -175,6 +179,7 @@ namespace VMManager
 	static void ApplyArcadeSessionSettings(SettingsInterface& si);
 	static u32 GetCRCForPatches();
 	static void UpdateDiscDetails(bool booting);
+	static std::string GetMemcardFilters();
 	static void ClearDiscDetails();
 	static void HandleELFChange(bool verbose_patches_if_changed);
 	static void UpdateELFInfo(std::string elf_path);
@@ -189,10 +194,10 @@ namespace VMManager
 	static void DoSaveState(const char* filename, s32 slot_for_message, bool zip_on_thread, bool backup_old_state, std::function<void(const std::string&)> error_callback);
 	static void ZipSaveState(std::unique_ptr<ArchiveEntryList> elist,
 		std::unique_ptr<SaveStateScreenshotData> screenshot, const char* filename,
-		s32 slot_for_message, std::function<void(const std::string&)> error_callback);
-	static void ZipSaveStateOnThread(std::unique_ptr<ArchiveEntryList> elist,
-		std::unique_ptr<SaveStateScreenshotData> screenshot, std::string filename,
-		s32 slot_for_message, std::function<void(const std::string&)> error_callback);
+		s32 slot_for_message, bool backup_old_state, std::function<void(const std::string&)> error_callback);
+	static void ZipSaveStateInTurn(std::unique_ptr<ArchiveEntryList> elist,
+		std::unique_ptr<SaveStateScreenshotData> screenshot, std::list<std::string>::iterator save,
+		s32 slot_for_message, bool backup_old_state, std::function<void(const std::string&)> error_callback);
 
 	static void LoadSettings();
 	static void LoadCoreSettings(SettingsInterface& si);
@@ -204,7 +209,6 @@ namespace VMManager
 	static void AccumulateSessionPlaytime();
 	static void ResetResumeTimestamp();
 	static void SaveSessionTime(const std::string& prev_serial);
-	static void ReloadPINE();
 
 	static float GetTargetSpeedForLimiterMode(LimiterModeType mode);
 	static void UpdateLimiterGraphics(bool speed_changed);
@@ -237,14 +241,29 @@ static bool s_cpu_implementation_changed = false;
 static bool s_cpu_providers_initialized = false;
 static Threading::ThreadHandle s_vm_thread_handle;
 
+namespace
+{
+	// Only the CPU thread touches this queue, including when it pumps host events at vsync.
+	bool s_inside_execution = false;
+	std::atomic<void (*)()> s_interrupt_execution{nullptr};
+	std::atomic_bool s_boundary_requested{false};
+	std::vector<std::function<void()>> s_after_execution;
+}
+
 static bool ArePatchesDisabledByEmulationOnlyMode()
 {
 	return s_emulation_only_mode.load(std::memory_order_acquire) &&
 		(s_emulation_only_release_flags.load(std::memory_order_acquire) & VMManager::EMULATION_ONLY_RELEASE_PATCHES) != 0;
 }
 
-static std::deque<std::thread> s_save_state_threads;
-static std::mutex s_save_state_threads_mutex;
+// The file names of the saves that are being packed and written, oldest first. A save leaves the list once its file is
+// there or it has failed.
+static std::list<std::string> s_pending_saves;
+static std::mutex s_pending_saves_mutex;
+static std::condition_variable s_pending_save_finished;
+#ifdef PCSX2_RECOMPILER_TESTS
+static bool s_hold_saves_for_tests = false;
+#endif
 
 static std::recursive_mutex s_info_mutex;
 static std::string s_disc_serial;
@@ -373,6 +392,11 @@ void VMManager::Internal::SetStateForTests(VMState state)
 {
 	s_state.store(state, std::memory_order_release);
 }
+
+void VMManager::Internal::SetDiscSerialForTests(std::string serial)
+{
+	s_disc_serial = std::move(serial);
+}
 #endif
 
 void VMManager::AccumulateSessionPlaytime()
@@ -487,9 +511,13 @@ namespace PanelSync
 			beat.mode = beat.stamp = 0;
 		}
 	}
+}
+#endif
 
-	// Reason::None when the frame limiter may follow the panel, else the first condition that fails.
-	static Reason Eligible()
+#if defined(__ANDROID__) || defined(PCSX2_RECOMPILER_TESTS)
+namespace PanelSync
+{
+	Reason Eligible()
 	{
 		const auto& gs = EmuConfig.GS;
 		if (VMManager::GetState() != VMState::Running)
@@ -504,8 +532,6 @@ namespace PanelSync
 			return Reason::SyncedToHost;
 		if (VMManager::IsUsingVSyncForTiming())
 			return Reason::VSyncTiming;
-		if (gs.LsfgEnabled)
-			return Reason::FrameGeneration;
 		if (!(gs.VsyncQueueSize > 0))
 			return Reason::NoQueue;
 		if (const Reason chain = Chain(record.present_mode.load(std::memory_order_relaxed), GSIsHardwareRenderer()); chain != Reason::None)
@@ -518,7 +544,12 @@ namespace PanelSync
 			return Reason::Mismatch;
 		return Reason::None;
 	}
+}
+#endif
 
+#ifdef __ANDROID__
+namespace PanelSync
+{
 	// Only the screen's rate keeps the lock out: it would follow with the screen at the game's.
 	static bool AtOtherRate(Reason reason)
 	{
@@ -653,7 +684,7 @@ namespace PanelSync
 }
 #endif
 
-void VMManager::SetState(VMState state)
+void VMManager::SetState(VMState state, bool keep_taps)
 {
 	// Some state transitions aren't valid.
 	const VMState old_state = s_state.load(std::memory_order_acquire);
@@ -684,7 +715,8 @@ void VMManager::SetState(VMState state)
 			PerformanceMetrics::Reset();
 			ResetFrameLimiter();
 			// What the player tapped while paused was not for the game.
-			Pad::ForgetUnreadPresses();
+			if (!keep_taps)
+				Pad::ForgetUnreadPresses();
 			AutoTune::OnResumed();
 		}
 
@@ -723,13 +755,13 @@ void VMManager::SetState(VMState state)
 bool VMManager::HasValidVM()
 {
 	const VMState state = s_state.load(std::memory_order_acquire);
-	return (state >= VMState::Running && state <= VMState::Resetting);
+	return (state == VMState::Running || state == VMState::Paused);
 }
 
 bool VMManager::HasValidOrInitializingVM()
 {
 	const VMState state = s_state.load(std::memory_order_acquire);
-	return (state >= VMState::Initializing && state <= VMState::Resetting);
+	return (state >= VMState::Initializing && state <= VMState::Paused);
 }
 
 std::string VMManager::GetArcadeGameDataDirectory()
@@ -816,6 +848,20 @@ bool VMManager::Internal::IsOnCPUThread()
 	return owner == std::this_thread::get_id();
 }
 
+#ifdef PCSX2_RECOMPILER_TESTS
+void VMManager::Internal::SetCPUThreadForTests(bool registered)
+{
+	s_cpu_thread_id.store(registered ? std::this_thread::get_id() : std::thread::id(), std::memory_order_release);
+}
+
+void VMManager::Internal::HoldSavesForTests(bool hold)
+{
+	std::unique_lock lock(s_pending_saves_mutex);
+	s_hold_saves_for_tests = hold;
+	s_pending_save_finished.notify_all();
+}
+#endif
+
 // EnableVUAot in the global settings (the base layer, whatever a game's settings say).
 static bool GetGlobalVuAot()
 {
@@ -900,6 +946,9 @@ void VMManager::Internal::CPUThreadShutdown()
 {
 	ShutdownDiscordPresence();
 
+	// The setting is off until the settings are loaded again. Achievements::Shutdown() ends hardcore mode, and the
+	// ReloadPINE() that follows, at once or after this function, would open the server with nobody left to close it.
+	EmuConfig.EnablePINE = false;
 	PINEServer::Deinitialize();
 
 	Achievements::Shutdown(false);
@@ -929,6 +978,11 @@ void VMManager::Internal::CPUThreadShutdown()
 
 #ifdef _WIN32
 	CoUninitialize();
+#endif
+
+#if !defined(__ANDROID__) && !(defined(__APPLE__) && TARGET_OS_IPHONE)
+	// On Android and iOS the app lives on after this. It calls FlushPendingRequests() before it ends or sleeps.
+	Achievements::WaitForSubmissions(10.0f);
 #endif
 
 	// Ensure emulog gets flushed.
@@ -1264,6 +1318,11 @@ void VMManager::LoadCoreSettings(SettingsInterface& si)
 {
 	SettingsLoadWrapper slw(si);
 	EmuConfig.LoadSave(slw);
+	if (!HasValidVM() || EmuConfig.TextureDumpingChoice == EmuConfig.GS.DumpReplaceableTextures)
+		EmuConfig.TextureDumpingChoice.reset();
+	else if (EmuConfig.TextureDumpingChoice.has_value())
+		EmuConfig.GS.DumpReplaceableTextures = *EmuConfig.TextureDumpingChoice;
+	UpdateCurrentAspectRatio();
 #if defined(__ANDROID__)
 	// Both full settings loads and ELF changes resolve the two INI layers here.
 	FileMcd_ValidateSlots(EmuConfig, EmuFolders::MemoryCards, s_disc_serial);
@@ -1291,7 +1350,7 @@ void VMManager::LoadCoreSettings(SettingsInterface& si)
 	if (const SettingsInterface* game_layer = Host::Internal::GetGameSettingsLayer())
 	{
 		const PerGameOverrides overrides = ComputePerGameOverrides(*game_layer);
-		EmuConfig.GS.UserHackOverrides |= overrides.gs_hacks;
+		ApplyGSHardwareClaims(EmuConfig.GS, si, overrides);
 		EmuConfig.PerGameClaimsEECycleRate = overrides.Has(SpeedHack::EECycleRate);
 	}
 
@@ -1301,7 +1360,11 @@ void VMManager::LoadCoreSettings(SettingsInterface& si)
 	EnforceAchievementsChallengeModeSettings();
 
 	// Remove any user-specified hacks in the config (we don't want stale/conflicting values when it's globally disabled).
+#if defined(__ANDROID__)
+	EmuConfig.GS.MaskUserHacks(true, si.GetBoolValue("EmuCore/GS", "AndroidIndividualHardwareFixes", false));
+#else
 	EmuConfig.GS.MaskUserHacks();
+#endif
 	EmuConfig.GS.MaskUpscalingHacks();
 
 	// DEBUG (ARM64): the microVU1-vs-interpreter shadow differential needs VU1 to run
@@ -1613,6 +1676,21 @@ void VMManager::ApplyDynamicPacing()
 		GSPace::OnSettingsChanged();
 }
 
+bool VMManager::ToggleTextureDumping()
+{
+	pxAssert(Internal::IsOnCPUThread());
+	if (!HasValidVM())
+		return false;
+
+	const bool dumping = !EmuConfig.GS.DumpReplaceableTextures;
+	EmuConfig.GS.DumpReplaceableTextures = dumping;
+	// A second press is back at the stored choice.
+	EmuConfig.TextureDumpingChoice = EmuConfig.TextureDumpingChoice.has_value() ? std::nullopt : std::optional<bool>(dumping);
+	if (MTGS::IsOpen())
+		MTGS::ApplySettings();
+	return dumping;
+}
+
 bool VMManager::ReloadGameSettings()
 {
 	if (!UpdateGameSettingsLayer())
@@ -1635,6 +1713,19 @@ std::string VMManager::GetGameSettingsPath(const std::string_view game_serial, u
 	return game_serial.empty() ?
 	           Path::Combine(EmuFolders::GameSettings, fmt::format("{:08X}.ini", game_crc)) :
 	           Path::Combine(EmuFolders::GameSettings, fmt::format("{}_{:08X}.ini", sanitized_serial, game_crc));
+}
+
+std::string VMManager::FindGameSettingsPath(const std::string_view game_serial, u32 game_crc)
+{
+	std::string path(GetGameSettingsPath(game_serial, game_crc));
+	// Every arcade game has CRC 0, so 00000000.ini is not the file of any one game.
+	if (game_crc != 0 && !FileSystem::FileExists(path.c_str()))
+	{
+		std::string legacy(GetGameSettingsPath({}, game_crc));
+		if (FileSystem::FileExists(legacy.c_str()))
+			return legacy;
+	}
+	return path;
 }
 
 std::string VMManager::GetDiscOverrideFromGameSettings(const std::string& elf_path)
@@ -1686,10 +1777,21 @@ void VMManager::Internal::UpdateEmuFolders()
 	const std::string old_patches_directory(EmuFolders::Patches);
 	const std::string old_memcards_directory(EmuFolders::MemoryCards);
 	const std::string old_textures_directory(EmuFolders::Textures);
+	const std::string old_game_settings_directory(EmuFolders::GameSettings);
+	const std::string old_input_profiles_directory(EmuFolders::InputProfiles);
 
 	auto lock = Host::GetSettingsLock();
 	EmuFolders::LoadConfig(*Host::Internal::GetBaseSettingsLayer());
-	EmuFolders::EnsureFoldersExist();
+
+	// These folders were made at the start. When one is gone, and no other was chosen for it, its card was taken out. A new
+	// one in its place would pass for the one on the card, with nothing in it.
+	const auto gone = [](const std::string& folder) { return !folder.empty() && !FileSystem::DirectoryExists(folder.c_str()); };
+	if (!gone(EmuFolders::Settings) &&
+		!(EmuFolders::GameSettings == old_game_settings_directory && gone(EmuFolders::GameSettings)) &&
+		!(EmuFolders::InputProfiles == old_input_profiles_directory && gone(EmuFolders::InputProfiles)))
+	{
+		EmuFolders::EnsureFoldersExist();
+	}
 
 	if (VMManager::HasValidVM())
 	{
@@ -1699,24 +1801,15 @@ void VMManager::Internal::UpdateEmuFolders()
 
 		if (EmuFolders::MemoryCards != old_memcards_directory)
 		{
-			std::string memcardFilters = "";
-			if (const GameDatabaseSchema::GameEntry* game = GameDatabase::findGame(s_disc_serial))
-			{
-				memcardFilters = game->memcardFiltersAsString();
-			}
-
 			AutoEject::SetAll();
 
 			if (!GSDumpReplayer::IsReplayingDump())
-				FileMcd_Reopen(memcardFilters.empty() ? s_disc_serial : memcardFilters);
+				FileMcd_Reopen(GetMemcardFilters());
 		}
 
 		if (EmuFolders::Textures != old_textures_directory)
 		{
-			MTGS::RunOnGSThread([]() {
-				if (VMManager::HasValidVM())
-					GSTextureReplacements::ReloadReplacementMap();
-			});
+			MTGS::RunOnGSThread(&GSTextureReplacements::ReloadPack);
 		}
 	}
 }
@@ -1803,6 +1896,14 @@ std::string VMManager::GetSerialForGameSettings()
 void (*g_android_before_game_settings_load)(const std::string& serial, const std::string& path) = nullptr;
 #endif
 
+// A running game keeps the settings it has while their file cannot be read, as when its card was taken out. Without them
+// it would go on with the global ones in the middle of play. Settings of another file are not kept.
+static std::unique_ptr<INISettingsInterface> KeepSettingsOf(
+	const std::string_view filename, std::unique_ptr<INISettingsInterface>& in_use)
+{
+	return (in_use && in_use->GetFileName() == filename) ? std::move(in_use) : nullptr;
+}
+
 bool VMManager::UpdateGameSettingsLayer()
 {
 	std::unique_ptr<INISettingsInterface> new_interface;
@@ -1810,21 +1911,15 @@ bool VMManager::UpdateGameSettingsLayer()
 	if (s_disc_crc != 0 || (Arcade::IsActive() && !s_disc_serial.empty()))
 	{
 		const std::string serial = GetSerialForGameSettings();
-		std::string filename(GetGameSettingsPath(serial, s_disc_crc));
 #if defined(__ANDROID__)
 		if (g_android_before_game_settings_load)
-			g_android_before_game_settings_load(serial, filename);
+			g_android_before_game_settings_load(serial, GetGameSettingsPath(serial, s_disc_crc));
 #endif
-		if (!FileSystem::FileExists(filename.c_str()) && !Arcade::IsActive())
-		{
-			// try the legacy format (crc.ini)
-			filename = GetGameSettingsPath({}, s_disc_crc);
-		}
-
-		if (FileSystem::FileExists(filename.c_str()))
+		std::string filename(FindGameSettingsPath(serial, s_disc_crc));
+		if (!FileSystem::FileIsAbsent(filename.c_str()))
 		{
 			Console.WriteLn("Loading game settings from '%s'...", filename.c_str());
-			new_interface = std::make_unique<INISettingsInterface>(std::move(filename));
+			new_interface = std::make_unique<INISettingsInterface>(filename);
 #ifdef __ANDROID__
 			const bool editable = new_interface->LoadForEdit();
 #else
@@ -1832,8 +1927,18 @@ bool VMManager::UpdateGameSettingsLayer()
 #endif
 			if (!editable && !new_interface->Load())
 			{
-				Console.Error("Failed to parse game settings ini '%s'", new_interface->GetFileName().c_str());
-				new_interface.reset();
+				Console.Error("Failed to read game settings ini '%s'", filename.c_str());
+				new_interface = KeepSettingsOf(filename, s_game_settings_interface);
+				// The file of the old name is not found while nothing can be found.
+				if (!new_interface && s_disc_crc != 0)
+					new_interface = KeepSettingsOf(GetGameSettingsPath({}, s_disc_crc), s_game_settings_interface);
+				if (new_interface || FileSystem::FileExists(filename.c_str()))
+				{
+					Host::AddIconOSDMessage("GameSettingsUnread", ICON_FA_TRIANGLE_EXCLAMATION,
+						new_interface ? TRANSLATE_SV("VMManager", "The settings of this game cannot be read. It keeps the ones it has.") :
+										TRANSLATE_SV("VMManager", "The settings of this game cannot be read. It runs with the global settings."),
+						Host::OSD_WARNING_DURATION);
+				}
 			}
 #ifdef __ANDROID__
 			else if (!editable)
@@ -1867,15 +1972,16 @@ bool VMManager::UpdateGameSettingsLayer()
 	if (!input_profile_name.empty())
 	{
 		const std::string filename(GetInputProfilePath(input_profile_name));
-		if (FileSystem::FileExists(filename.c_str()))
+		if (!FileSystem::FileIsAbsent(filename.c_str()))
 		{
 			Console.WriteLn("Loading input profile from '%s'...", filename.c_str());
-			input_interface = std::make_unique<INISettingsInterface>(std::move(filename));
+			input_interface = std::make_unique<INISettingsInterface>(filename);
 			if (!input_interface->Load())
 			{
-				Console.Error("Failed to parse input profile ini '%s'", input_interface->GetFileName().c_str());
-				input_interface.reset();
-				input_profile_name = {};
+				Console.Error("Failed to read input profile ini '%s'", filename.c_str());
+				input_interface = KeepSettingsOf(filename, s_input_settings_interface);
+				if (!input_interface)
+					input_profile_name = {};
 			}
 		}
 		else
@@ -1896,9 +2002,21 @@ bool VMManager::ReloadGameSettingsLayer()
 	return UpdateGameSettingsLayer();
 }
 
+/// The saves a folder memory card shows.
+std::string VMManager::GetMemcardFilters()
+{
+	std::unique_lock lock(s_info_mutex);
+	// The empty part after the slash matches every folder, so the PS2's own menu lists all saves.
+	if (s_disc_serial == BiosSerial && s_current_crc == 0)
+		return "/";
+
+	const GameDatabaseSchema::GameEntry* game = GameDatabase::findGame(s_disc_serial);
+	std::string filters = game ? game->memcardFiltersAsString() : std::string();
+	return filters.empty() ? s_disc_serial : filters;
+}
+
 void VMManager::UpdateDiscDetails(bool booting)
 {
-	std::string memcardFilters;
 	{
 		// Only need to protect writes with the mutex.
 		std::unique_lock lock(s_info_mutex);
@@ -1975,12 +2093,14 @@ void VMManager::UpdateDiscDetails(bool booting)
 
 		s_title_en_search.clear();
 		s_title_en_replace.clear();
-		std::string custom_title = GameList::GetCustomTitleForPath(CDVDsys_GetFile(CDVDsys_GetSourceType()));
+		bool title_is_custom = false;
+		std::string custom_title = GameList::GetCustomTitleForPath(CDVDsys_GetFile(CDVDsys_GetSourceType()), &title_is_custom);
 		if (serial_is_valid)
 		{
 			if (const GameDatabaseSchema::GameEntry* game = GameDatabase::findGame(s_disc_serial))
 			{
-				if (!game->name_en.empty())
+				// A title the player gave is shown as it is, as in the list.
+				if (!game->name_en.empty() && !title_is_custom)
 				{
 					s_title_en_search = game->name;
 					s_title_en_replace = game->name_en;
@@ -2003,8 +2123,6 @@ void VMManager::UpdateDiscDetails(bool booting)
 				{
 					title = std::move(game_title);
 				}
-
-				memcardFilters = game->memcardFiltersAsString();
 			}
 			else
 			{
@@ -2060,7 +2178,7 @@ void VMManager::UpdateDiscDetails(bool booting)
 		Achievements::GameChanged(s_disc_crc, s_current_crc);
 		ReloadPINE();
 		UpdateDiscordPresence(s_state.load(std::memory_order_relaxed) == VMState::Initializing);
-		FileMcd_Reopen(memcardFilters.empty() ? s_disc_serial : memcardFilters);
+		FileMcd_Reopen(GetMemcardFilters());
 	}
 }
 
@@ -2660,7 +2778,8 @@ VMBootResult VMManager::Initialize(const VMBootParameters& boot_params, Error* e
 		}
 	}
 
-	if (!cdvdLock(error))
+	// Another image may be being read in the background, for the achievements of the library for instance.
+	if (!cdvdLock(error, CDVD_LOCK_WAIT))
 		return VMBootResult::StartupFailure;
 
 	ScopedGuard unlock_cdvd = &cdvdUnlock;
@@ -3125,6 +3244,8 @@ void VMManager::Shutdown(bool save_resume_state)
 	UpdateInhibitScreensaver(false);
 	Host::OnVMDestroyed();
 
+	StopFMV();
+
 	// clear out any potentially-incorrect settings from the last game
 	LoadSettings();
 	UpdateLimiterGraphics(false);
@@ -3155,14 +3276,17 @@ void VMManager::Reset()
 #endif
 	pxAssert(HasValidVM());
 
-	// If we're running, we're probably going to be executing this at event test time,
-	// at vsync, which happens in the middle of event handling. Resetting everything
-	// immediately here is a bad idea (tm), in fact, it breaks some games (e.g. TC:NYC).
-	// So, instead, we tell the rec to exit execution, _then_ reset. Paused is fine here,
-	// since the rec won't be running, so it's safe to immediately reset there.
-	if (s_state.load(std::memory_order_acquire) == VMState::Running)
+	// Inside Execute() this is called from the event test, at vsync, which is in the middle of
+	// event handling. Resetting everything there breaks some games (e.g. TC:NYC). So tell the
+	// CPU to leave its execution, and reset once it has. A stop asked for meanwhile wins.
+	if (s_inside_execution)
 	{
-		s_state.store(VMState::Resetting, std::memory_order_release);
+		// The machine a broken state left does not need the reset any more once another state has loaded in full.
+		s_after_execution.push_back([for_broken_state = SaveState_IsPartlyLoaded()]() {
+			if (HasValidVM() && (!for_broken_state || SaveState_IsPartlyLoaded()))
+				Reset();
+		});
+		Cpu->ExitExecution();
 		return;
 	}
 
@@ -3186,6 +3310,7 @@ void VMManager::Reset()
 	vu1Thread.WaitVU();
 	vu1Thread.Reset();
 	MTGS::WaitGS();
+	StopFMV();
 
 	const bool elf_was_changed = (s_current_crc != 0);
 	ClearELFInfo();
@@ -3224,10 +3349,6 @@ void VMManager::Reset()
 	GSPace::OnBoot();
 	AutoTune::OnSceneChanged();
 	Placement::OnSceneChanged();
-
-	// If we were paused, state won't be resetting, so don't flip back to running.
-	if (s_state.load(std::memory_order_acquire) == VMState::Resetting)
-		s_state.store(VMState::Running, std::memory_order_release);
 }
 
 bool SaveStateBase::vmFreeze()
@@ -3308,8 +3429,13 @@ std::string VMManager::GetSaveStateFileName(const char* filename, s32 slot, bool
 
 bool VMManager::HasSaveStateInSlot(const char* game_serial, u32 game_crc, s32 slot)
 {
-	std::string filename(GetSaveStateFileName(game_serial, game_crc, slot));
-	return (!filename.empty() && FileSystem::FileExists(filename.c_str()));
+	const std::string filename(GetSaveStateFileName(game_serial, game_crc, slot));
+	if (filename.empty())
+		return false;
+
+	std::unique_lock lock(s_pending_saves_mutex);
+	return std::find(s_pending_saves.begin(), s_pending_saves.end(), filename) != s_pending_saves.end() ||
+		   FileSystem::FileExists(filename.c_str());
 }
 
 std::string VMManager::GetCurrentSaveStateFileName(s32 slot, bool backup)
@@ -3322,6 +3448,9 @@ static void FinishStateLoad(const char* filename)
 {
 	Host::OnSaveStateLoaded(filename, true);
 	GSPace::OnStateLoaded();
+	// A state taken in the game skips the entry point, which normally reports this.
+	if (s_elf_executed)
+		VMManager::NotifyBootPatchesApplied();
 	PadScript::OnStateLoaded();
 	if (g_InputRecording.isActive())
 	{
@@ -3329,7 +3458,6 @@ static void FinishStateLoad(const char* filename)
 		MTGS::PresentCurrentFrame();
 	}
 
-	MemcardBusy::CheckSaveStateDependency();
 	AutoTune::OnSceneChanged();
 	Placement::OnSceneChanged();
 
@@ -3361,11 +3489,13 @@ bool PineDebug::Checkpoint::Reload(Error* error)
 		return false;
 	}
 	FinishStateLoad(label);
+	MemcardBusy::CheckSaveStateDependency();
 	return true;
 }
 #endif
 
-bool VMManager::DoLoadState(const char* filename, Error* error)
+// Whether a state may be loaded now. If so, what refers to the machine as it is now ends here.
+static bool BeginStateLoad(const char* filename, Error* error)
 {
 	if (!PineDebug::Checkpoint::Input().empty())
 	{
@@ -3388,32 +3518,46 @@ bool VMManager::DoLoadState(const char* filename, Error* error)
 	}
 	PineDebug::Invalidate();
 	Host::OnSaveStateLoading(filename);
+	return true;
+}
 
+bool VMManager::DoLoadState(const char* filename, Error* error)
+{
+	if (!BeginStateLoad(filename, error))
+		return false;
+
+	// The file may still be being written.
+	WaitForSaveStateFlush();
 	if (!SaveState_UnzipFromDisk(filename, error))
 		return false;
 
 	FinishStateLoad(filename);
+	MemcardBusy::CheckSaveStateDependency();
 	return true;
+}
+
+// The machine as it is now, for a save state.
+static std::unique_ptr<ArchiveEntryList> DownloadState(Error* error)
+{
+	if (GSDumpReplayer::IsReplayingDump())
+	{
+		Error::SetString(error, TRANSLATE_STR("VMManager", "Cannot save state while replaying a GS dump."));
+		return nullptr;
+	}
+	if (PineDebug::Dirty())
+	{
+		Error::SetStringView(error, "Cannot save an edited debugger session.");
+		return nullptr;
+	}
+
+	IopThread::VmHold iop_hold;
+	return SaveState_DownloadState(error);
 }
 
 void VMManager::DoSaveState(const char* filename, s32 slot_for_message, bool zip_on_thread, bool backup_old_state, std::function<void(const std::string&)> error_callback)
 {
-	if (GSDumpReplayer::IsReplayingDump())
-	{
-		error_callback(TRANSLATE_STR("VMManager", "Cannot save state while replaying a GS dump."));
-		return;
-	}
-	if (PineDebug::Dirty())
-	{
-		if (error_callback)
-			error_callback("Cannot save an edited debugger session.");
-		return;
-	}
-
-	IopThread::VmHold iop_hold;
-
 	Error error;
-	std::unique_ptr<ArchiveEntryList> elist = SaveState_DownloadState(&error);
+	std::unique_ptr<ArchiveEntryList> elist = DownloadState(&error);
 	if (!elist)
 	{
 		error_callback(error.GetDescription());
@@ -3422,30 +3566,20 @@ void VMManager::DoSaveState(const char* filename, s32 slot_for_message, bool zip
 
 	std::unique_ptr<SaveStateScreenshotData> screenshot = SaveState_SaveScreenshot();
 
-	if (FileSystem::FileExists(filename) && backup_old_state)
-	{
-		const std::string backup_filename(fmt::format("{}.backup", filename));
-		Console.WriteLn(fmt::format("Creating save state backup {}...", backup_filename));
-		if (!FileSystem::RenamePath(filename, backup_filename.c_str()))
-		{
-			error_callback(fmt::format(
-				TRANSLATE_FS("VMManager", "Cannot back up old save state '{}'."),
-				Path::GetFileName(filename)));
-			return;
-		}
-	}
+	std::unique_lock lock(s_pending_saves_mutex);
+	const auto save = s_pending_saves.emplace(s_pending_saves.end(), filename);
+	lock.unlock();
 
 	if (zip_on_thread)
 	{
-		// lock order here is important; the thread could exit before we resume here.
-		std::unique_lock lock(s_save_state_threads_mutex);
-		s_save_state_threads.emplace_back(&VMManager::ZipSaveStateOnThread, std::move(elist), std::move(screenshot),
-			std::string(filename), slot_for_message, std::move(error_callback));
+		std::thread(&VMManager::ZipSaveStateInTurn, std::move(elist), std::move(screenshot), save, slot_for_message,
+			backup_old_state, std::move(error_callback))
+			.detach();
 	}
 	else
 	{
-		ZipSaveState(
-			std::move(elist), std::move(screenshot), filename, slot_for_message, std::move(error_callback));
+		ZipSaveStateInTurn(std::move(elist), std::move(screenshot), save, slot_for_message, backup_old_state,
+			std::move(error_callback));
 	}
 
 	Host::OnSaveStateSaved(filename);
@@ -3453,23 +3587,70 @@ void VMManager::DoSaveState(const char* filename, s32 slot_for_message, bool zip
 	return;
 }
 
+// Android labels files 00 through 09 as slots 1 through 10. Keep the file index for OSD keys.
+static constexpr s32 DisplaySaveSlot(s32 slot)
+{
+#ifdef __ANDROID__
+	return slot >= 0 && slot < VMManager::NUM_SAVE_STATE_SLOTS ? slot + 1 : slot;
+#else
+	return slot;
+#endif
+}
+
+#ifdef __ANDROID__
+static_assert(DisplaySaveSlot(0) == 1 && DisplaySaveSlot(9) == 10);
+static_assert(DisplaySaveSlot(VMManager::SAVESTATE_SLOT_AUTOSAVE) == VMManager::SAVESTATE_SLOT_AUTOSAVE);
+#endif
+
+// Moves a complete state from [written] to [filename]. The state that was there becomes the .backup, in place of an older
+// one. If the program ends between the two moves, that state is the .backup and there is none at [filename].
+static bool ReplaceStateKeepingBackup(const std::string& written, const char* filename, Error* error)
+{
+	const std::string backup(fmt::format("{}.backup", filename));
+	const bool replaces = FileSystem::FileExists(filename);
+	if (replaces)
+	{
+		Console.WriteLn(fmt::format("Creating save state backup {}...", backup));
+		if (!FileSystem::RenamePath(filename, backup.c_str()))
+		{
+			Error::SetString(error, fmt::format(TRANSLATE_FS("VMManager", "Cannot back up old save state '{}'."), Path::GetFileName(filename)));
+			return false;
+		}
+	}
+	if (FileSystem::RenamePath(written.c_str(), filename, error))
+		return true;
+
+	if (replaces)
+		FileSystem::RenamePath(backup.c_str(), filename);
+	return false;
+}
+
 void VMManager::ZipSaveState(std::unique_ptr<ArchiveEntryList> elist,
 	std::unique_ptr<SaveStateScreenshotData> screenshot, const char* filename,
-	s32 slot_for_message, std::function<void(const std::string&)> error_callback)
+	s32 slot_for_message, bool backup_old_state, std::function<void(const std::string&)> error_callback)
 {
 	Common::Timer timer;
 
+	// The older state stays in its place until this one is complete. Without a backup, libzip does it that way by itself.
+	const std::string written = backup_old_state ? fmt::format("{}.new", filename) : std::string(filename);
 	Error error;
-	if (!SaveState_ZipToDisk(std::move(elist), std::move(screenshot), filename, &error))
+	bool saved = SaveState_ZipToDisk(std::move(elist), std::move(screenshot), written.c_str(), &error);
+	if (saved && backup_old_state && !ReplaceStateKeepingBackup(written, filename, &error))
 	{
-		error_callback(error.GetDescription());
+		FileSystem::DeleteFilePath(written.c_str());
+		saved = false;
+	}
+	if (!saved)
+	{
+		// The player knows the state by the name it was to have.
+		error_callback(StringUtil::ReplaceAll(error.GetDescription(), written, filename));
 		return;
 	}
 
 	if (slot_for_message >= 0 && VMManager::HasValidVM())
 	{
 		Host::AddIconOSDMessage(fmt::format("SaveStateSlot{}", slot_for_message), ICON_FA_FLOPPY_DISK,
-			fmt::format(TRANSLATE_FS("VMManager", "Saved state to slot {}."), slot_for_message),
+			fmt::format(TRANSLATE_FS("VMManager", "Saved state to slot {}."), DisplaySaveSlot(slot_for_message)),
 			Host::OSD_QUICK_DURATION);
 	}
 	else if (slot_for_message < 0)
@@ -3488,40 +3669,30 @@ void VMManager::ZipSaveState(std::unique_ptr<ArchiveEntryList> elist,
 	DevCon.WriteLn("Zipping save state to '%s' took %.2f ms", filename, timer.GetTimeMilliseconds());
 }
 
-void VMManager::ZipSaveStateOnThread(std::unique_ptr<ArchiveEntryList> elist,
-	std::unique_ptr<SaveStateScreenshotData> screenshot, std::string filename,
-	s32 slot_for_message, std::function<void(const std::string&)> error_callback)
+void VMManager::ZipSaveStateInTurn(std::unique_ptr<ArchiveEntryList> elist,
+	std::unique_ptr<SaveStateScreenshotData> screenshot, std::list<std::string>::iterator save,
+	s32 slot_for_message, bool backup_old_state, std::function<void(const std::string&)> error_callback)
 {
-	ZipSaveState(
-		std::move(elist), std::move(screenshot), filename.c_str(), slot_for_message, std::move(error_callback));
+	std::unique_lock lock(s_pending_saves_mutex);
+	// Older saves to the same file go first. Otherwise one that takes longer to pack would replace this one.
+	s_pending_save_finished.wait(lock, [save]() { return std::find(s_pending_saves.begin(), save, *save) == save; });
+#ifdef PCSX2_RECOMPILER_TESTS
+	s_pending_save_finished.wait(lock, []() { return !s_hold_saves_for_tests; });
+#endif
+	lock.unlock();
 
-	// remove ourselves from the thread list. if we're joining, we might not be in there.
-	const auto this_id = std::this_thread::get_id();
-	std::unique_lock lock(s_save_state_threads_mutex);
-	for (auto it = s_save_state_threads.begin(); it != s_save_state_threads.end(); ++it)
-	{
-		if (it->get_id() == this_id)
-		{
-			it->detach();
-			s_save_state_threads.erase(it);
-			break;
-		}
-	}
+	ZipSaveState(
+		std::move(elist), std::move(screenshot), save->c_str(), slot_for_message, backup_old_state, std::move(error_callback));
+
+	lock.lock();
+	s_pending_saves.erase(save);
+	s_pending_save_finished.notify_all();
 }
 
 void VMManager::WaitForSaveStateFlush()
 {
-	std::unique_lock lock(s_save_state_threads_mutex);
-	while (!s_save_state_threads.empty())
-	{
-		// take a thread from the list and join with it. it won't self detatch then, but that's okay,
-		// since we're joining with it here.
-		std::thread save_thread(std::move(s_save_state_threads.front()));
-		s_save_state_threads.pop_front();
-		lock.unlock();
-		save_thread.join();
-		lock.lock();
-	}
+	std::unique_lock lock(s_pending_saves_mutex);
+	s_pending_save_finished.wait(lock, []() { return s_pending_saves.empty(); });
 }
 
 u32 VMManager::DeleteSaveStates(const char* game_serial, u32 game_crc, bool also_backups /* = true */)
@@ -3535,6 +3706,11 @@ u32 VMManager::DeleteSaveStates(const char* game_serial, u32 game_crc, bool also
 		if (FileSystem::FileExists(filename.c_str()) && FileSystem::DeleteFilePath(filename.c_str()))
 			deleted++;
 
+		// A complete state that the program had no time to move into the slot.
+		const std::string written = filename + ".new";
+		if (FileSystem::FileExists(written.c_str()) && FileSystem::DeleteFilePath(written.c_str()))
+			deleted++;
+
 		if (also_backups)
 		{
 			filename += ".backup";
@@ -3546,7 +3722,7 @@ u32 VMManager::DeleteSaveStates(const char* game_serial, u32 game_crc, bool also
 	return deleted;
 }
 
-bool VMManager::LoadState(const char* filename, Error* error)
+static bool CanLoadState(Error* error)
 {
 	if (Achievements::IsHardcoreModeActive())
 	{
@@ -3562,18 +3738,19 @@ bool VMManager::LoadState(const char* filename, Error* error)
 		return false;
 	}
 
-	// TODO: Save the current state so we don't need to reset.
-	if (!DoLoadState(filename, error))
-	{
-		Reset();
-		return false;
-	}
-
 	return true;
+}
+
+bool VMManager::LoadState(const char* filename, Error* error)
+{
+	return CanLoadState(error) && DoLoadState(filename, error);
 }
 
 bool VMManager::LoadStateFromSlot(s32 slot, bool backup, Error* error)
 {
+	// A slot that is being written has no file yet, or the one from before.
+	WaitForSaveStateFlush();
+
 	const std::string filename = GetCurrentSaveStateFileName(slot, backup);
 	if (filename.empty() || !FileSystem::FileExists(filename.c_str()))
 	{
@@ -3581,34 +3758,24 @@ bool VMManager::LoadStateFromSlot(s32 slot, bool backup, Error* error)
 		return false;
 	}
 
-	if (Achievements::IsHardcoreModeActive())
-	{
-		Error::SetString(error,
-			TRANSLATE_STR("VMManager", "Cannot load state while RetroAchievements Hardcore Mode is active."));
+	if (!LoadState(filename.c_str(), error))
 		return false;
-	}
 
-	if (MemcardBusy::IsBusy())
-	{
-		Error::SetString(error,
-			TRANSLATE_STR("VMManager",
-				"The memory card is busy, so the state load operation has been cancelled to prevent data loss."));
-		return false;
-	}
-
-	if (!DoLoadState(filename.c_str(), error))
-		return false;
+#ifdef __ANDROID__
+	if (slot < 0)
+		return true;
+#endif
 
 	if (backup)
 	{
 		Host::AddIconOSDMessage("LoadStateFromSlot", ICON_FA_FOLDER_OPEN,
-			fmt::format(TRANSLATE_FS("VMManager", "Loaded state from backup slot {}."), slot),
+			fmt::format(TRANSLATE_FS("VMManager", "Loaded state from backup slot {}."), DisplaySaveSlot(slot)),
 			Host::OSD_QUICK_DURATION);
 	}
 	else
 	{
 		Host::AddIconOSDMessage("LoadStateFromSlot", ICON_FA_FOLDER_OPEN,
-			fmt::format(TRANSLATE_FS("VMManager", "Loaded state from slot {}."), slot),
+			fmt::format(TRANSLATE_FS("VMManager", "Loaded state from slot {}."), DisplaySaveSlot(slot)),
 			Host::OSD_QUICK_DURATION);
 	}
 
@@ -3644,9 +3811,13 @@ void VMManager::SaveStateToSlot(s32 slot, bool zip_on_thread, std::function<void
 		return;
 	}
 
-	// if it takes more than a minute.. well.. wtf.
-	Host::AddIconOSDMessage(fmt::format("SaveStateSlot{}", slot), ICON_FA_FLOPPY_DISK,
-		fmt::format(TRANSLATE_FS("VMManager", "Saving state to slot {}..."), slot), 60.0f);
+#ifdef __ANDROID__
+	if (slot >= 0)
+#endif
+	{
+		Host::AddIconOSDMessage(fmt::format("SaveStateSlot{}", slot), ICON_FA_FLOPPY_DISK,
+			fmt::format(TRANSLATE_FS("VMManager", "Saving state to slot {}..."), DisplaySaveSlot(slot)), 60.0f);
+	}
 
 	auto callback = [error_callback = std::move(error_callback), slot](const std::string& error) {
 		Host::RemoveKeyedOSDMessage(fmt::format("SaveStateSlot{}", slot));
@@ -3655,6 +3826,29 @@ void VMManager::SaveStateToSlot(s32 slot, bool zip_on_thread, std::function<void
 
 	return DoSaveState(
 		filename.c_str(), slot, zip_on_thread, EmuConfig.BackupSavestate, std::move(callback));
+}
+
+bool VMManager::SaveStateToBuffer(std::vector<u8>* state, Error* error)
+{
+	if (MemcardBusy::IsBusy())
+	{
+		Error::SetString(error, TRANSLATE_STR("VMManager",
+			"The memory card is busy, so the state save operation has been cancelled to prevent data loss."));
+		return false;
+	}
+
+	std::unique_ptr<ArchiveEntryList> elist = DownloadState(error);
+	return elist && SaveState_ZipToBuffer(std::move(elist), SaveState_SaveScreenshot(), state, error);
+}
+
+bool VMManager::LoadStateFromBuffer(std::span<const u8> state, Error* error)
+{
+	constexpr const char* label = "<memory>";
+	if (!CanLoadState(error) || !BeginStateLoad(label, error) || !SaveState_UnzipFromBuffer(state.data(), state.size(), error))
+		return false;
+
+	FinishStateLoad(label);
+	return true;
 }
 
 LimiterModeType VMManager::GetLimiterMode()
@@ -4015,8 +4209,20 @@ bool VMManager::Internal::IsFrameAdvancing()
 	return s_frame_advance_count > 0;
 }
 
+#ifdef __ANDROID__
+void VMManager::SetAndroidFrameCap(u32 fps)
+{
+	const u64 interval = (fps && fps < GetFrameRate() - 0.5f) ? GetTickFrequency() / fps : 0;
+	GSSetMaxPresentFps(fps, interval);
+}
+#endif
+
 void VMManager::Internal::FrameRateChanged()
 {
+#ifdef __ANDROID__
+	// A saved cap can become effective or ineffective when the game changes video mode.
+	SetAndroidFrameCap(GSGetMaxPresentFps());
+#endif
 	UpdateTargetSpeed();
 }
 
@@ -4524,15 +4730,6 @@ void VMManager::ClampRuntimeConfigToAvailableCPUProviders()
 	}
 }
 
-namespace
-{
-	// Only the CPU thread touches this queue, including when it pumps host events at vsync.
-	bool s_inside_execution = false;
-	std::atomic<void (*)()> s_interrupt_execution{nullptr};
-	std::atomic_bool s_boundary_requested{false};
-	std::vector<std::function<void()>> s_after_execution;
-}
-
 void VMManager::RunAtExecutionBoundary(std::function<void()> task)
 {
 	Host::RunOnCPUThread([task = std::move(task)]() mutable {
@@ -4599,13 +4796,13 @@ void VMManager::IdlePollUpdate()
 	InputManager::PollSources();
 }
 
-void VMManager::SetPaused(bool paused)
+void VMManager::SetPaused(bool paused, bool keep_taps)
 {
 	if (!HasValidVM())
 		return;
 
 	Console.WriteLn(paused ? "(VMManager) Pausing..." : "(VMManager) Resuming...");
-	SetState(paused ? VMState::Paused : VMState::Running);
+	SetState(paused ? VMState::Paused : VMState::Running, keep_taps);
 }
 
 void VMManager::UpdateLimiterGraphics(bool speed_changed)
@@ -4904,6 +5101,22 @@ void VMManager::CheckForCPUConfigChanges(const Pcsx2Config& old_config)
 	}
 
 	Console.WriteLn("Updating CPU configuration...");
+
+	// The VU1 thread only starts programs, so when it is switched on the EE thread runs the one VU1 is in to its end. That
+	// is done with the old settings, which VU1's code and the cache file that new code goes to are for, and before
+	// ClearCPUExecutionCaches(), which drops both and VU1's place in the program.
+	const bool was_mtvu = old_config.Cpu.Recompiler.EnableVU1 && old_config.Speedhacks.vuThread;
+	if (!was_mtvu && THREAD_VU1)
+	{
+		const auto cpu = std::exchange(EmuConfig.Cpu, old_config.Cpu);
+		const auto speedhacks = std::exchange(EmuConfig.Speedhacks, old_config.Speedhacks);
+		const auto gamefixes = std::exchange(EmuConfig.Gamefixes, old_config.Gamefixes);
+		vu1Finish(false);
+		EmuConfig.Cpu = cpu;
+		EmuConfig.Speedhacks = speedhacks;
+		EmuConfig.Gamefixes = gamefixes;
+	}
+
 	FPControlRegister::SetCurrent(EmuConfig.Cpu.FPUFPCR);
 
 	// Before the code cache is thrown away below, so no emitted code and the
@@ -4913,7 +5126,8 @@ void VMManager::CheckForCPUConfigChanges(const Pcsx2Config& old_config)
 	// The IOP thread mode may have changed with the rest.
 	IopThread::OnCpuConfigChanged();
 
-	vif1MtvuChanged(old_config.Cpu.Recompiler.EnableVU1 && old_config.Speedhacks.vuThread);
+	// Before ClearCPUExecutionCaches() too: the VU1 thread may still be in the code that goes there.
+	vif1MtvuChanged(was_mtvu);
 
 	// The VU program cache toggle (EnableVUProgramCache, and EnableVUAot, which
 	// turns the cache on) is picked up by the mVUreset that ClearCPUExecutionCaches
@@ -5045,17 +5259,8 @@ void VMManager::CheckForMemoryCardConfigChanges(const Pcsx2Config& old_config)
 		}
 	}
 	// force reindexing, mc folder code is janky
-	std::string sioSerial;
-	{
-		std::unique_lock lock(s_info_mutex);
-		if (const GameDatabaseSchema::GameEntry* game = GameDatabase::findGame(s_disc_serial))
-			sioSerial = game->memcardFiltersAsString();
-		if (sioSerial.empty())
-			sioSerial = s_disc_serial;
-	}
-
 	if (!GSDumpReplayer::IsReplayingDump())
-		FileMcd_Reopen(sioSerial);
+		FileMcd_Reopen(GetMemcardFilters());
 }
 
 void VMManager::CheckForMiscConfigChanges(const Pcsx2Config& old_config)
@@ -5099,8 +5304,8 @@ void VMManager::CheckForMiscConfigChanges(const Pcsx2Config& old_config)
 void VMManager::CheckForConfigChanges(const Pcsx2Config& old_config)
 {
 	PineDebug::CheckPolicy();
-#ifdef __ANDROID__
-	// Android's live Turbo multiplier comes from the slider. Neither a settings
+#if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
+	// The live Turbo multiplier comes from the slider or a shortcut. Neither a settings
 	// reload nor an ELF change should replace it with the INI default.
 	if (HasValidVM() && s_limiter_mode == LimiterModeType::Turbo)
 		EmuConfig.EmulationSpeed.TurboScalar = old_config.EmulationSpeed.TurboScalar;
@@ -5108,8 +5313,10 @@ void VMManager::CheckForConfigChanges(const Pcsx2Config& old_config)
 #if defined(__APPLE__) && TARGET_OS_IPHONE
 	// GSreopen would recreate the Metal device under the running game, so a
 	// renderer, AA1 or back thread change brought in by a reload waits for the next boot.
+	// So does another memory card: a game keeps the card table it has read.
 	if (MTGS::IsOpen())
 	{
+		std::copy(std::begin(old_config.Mcd), std::end(old_config.Mcd), std::begin(EmuConfig.Mcd));
 		EmuConfig.GS.Renderer = old_config.GS.Renderer;
 		EmuConfig.GS.HWAA1 = old_config.GS.HWAA1;
 		EmuConfig.GS.BackThread = old_config.GS.BackThread;
@@ -5172,7 +5379,11 @@ void VMManager::ReloadPatches(bool reload_files, bool reload_enabled_list, bool 
 
 	// Might change widescreen mode.
 	if (Patch::ReloadPatchAffectingOptions())
+	{
 		ApplyCoreSettings();
+		// The patch's deinterlace mode was in EmuConfig before that, so it saw no change to send to the GS thread.
+		MTGS::ApplySettings();
+	}
 }
 
 bool VMManager::IsEmulationOnlyMode()
@@ -5309,7 +5520,6 @@ void VMManager::EnforceAchievementsChallengeModeSettings()
 
 	// Input recording/playback is probably an issue.
 	EmuConfig.EnableRecordingTools = false;
-	EmuConfig.EnablePINE = false;
 
 	// Framerates should be at default.
 	EmuConfig.GS.FramerateNTSC = Pcsx2Config::GSOptions::DEFAULT_FRAME_RATE_NTSC;
@@ -5839,14 +6049,16 @@ std::string VMManager::Internal::GetThreadPlacementDebug()
 
 void VMManager::ReloadPINE()
 {
-	const bool needs_reinit = (EmuConfig.EnablePINE != PINEServer::IsInitialized() ||
+	// Hardcore mode closes the server and leaves the setting alone, so the server is back as soon as the mode ends.
+	const bool enabled = EmuConfig.EnablePINE && !Achievements::IsHardcoreModeActive();
+	const bool needs_reinit = (enabled != PINEServer::IsInitialized() ||
 							   PINEServer::GetSlot() != EmuConfig.PINESlot);
 	if (!needs_reinit)
 		return;
 
 	PINEServer::Deinitialize();
 
-	if (EmuConfig.EnablePINE)
+	if (enabled)
 		PINEServer::Initialize(EmuConfig.PINESlot);
 }
 

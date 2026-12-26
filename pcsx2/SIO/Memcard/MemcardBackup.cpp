@@ -28,10 +28,6 @@
 #include <mutex>
 #include <set>
 
-#ifdef __APPLE__
-#include <TargetConditionals.h>
-#endif
-
 namespace MemcardBackup
 {
 	namespace
@@ -51,8 +47,11 @@ namespace MemcardBackup
 
 		constexpr int DEFLATE_LEVEL = 5;
 
-		// Everything that changes the backup folder or a card runs under this.
-		std::mutex s_store_mutex;
+		// Everything that changes the backup folder or a card runs under this. RestoreSnapshot() and BackUpCardNow()
+		// hold it from their check that no game runs until they are done, around the Store function that takes it
+		// too. A boot sets the VM's state first and then waits for this (WaitForRestore), so either it waits for them
+		// or they see it.
+		std::recursive_mutex s_store_mutex;
 
 		std::mutex s_handler_mutex;
 		RestorePromptHandler s_prompt_handler;
@@ -225,6 +224,11 @@ namespace MemcardBackup
 					return r;
 			}
 			return Reason::Manual;
+		}
+
+		bool IsSnapshotFile(std::string_view path)
+		{
+			return path.ends_with(".zip") || path.ends_with(".mcbak");
 		}
 
 		// Reads a snapshot's manifest. A zip that cannot be read is still returned, unhealthy, so the
@@ -580,17 +584,25 @@ namespace MemcardBackup
 
 	std::vector<std::string> Store::CardsWithBackups() const
 	{
-		std::vector<std::string> names;
-		FileSystem::FindResultsArray found;
-		FileSystem::FindFiles(m_backups_dir.c_str(), "*", FILESYSTEM_FIND_FOLDERS, &found);
-		for (const FILESYSTEM_FIND_DATA& fd : found)
+		std::set<std::string> names;
+		FileSystem::FindResultsArray folders;
+		FileSystem::FindFiles(m_backups_dir.c_str(), "*", FILESYSTEM_FIND_FOLDERS, &folders);
+		for (const FILESYSTEM_FIND_DATA& folder : folders)
 		{
-			const std::string name(Path::GetFileName(fd.FileName));
-			if (!name.empty() && name.front() != '.')
-				names.push_back(name);
+			const std::string name(Path::GetFileName(folder.FileName));
+			if (name.empty() || name.front() == '.')
+				continue;
+
+			// The folder's name is sanitised, so the card's own name comes from its snapshots.
+			FileSystem::FindResultsArray found;
+			FileSystem::FindFiles(folder.FileName.c_str(), "*", FILESYSTEM_FIND_FILES, &found);
+			for (const FILESYSTEM_FIND_DATA& fd : found)
+			{
+				if (IsSnapshotFile(fd.FileName))
+					names.insert(ReadSnapshot(fd.FileName, name).card);
+			}
 		}
-		std::sort(names.begin(), names.end());
-		return names;
+		return std::vector<std::string>(names.begin(), names.end());
 	}
 
 	std::vector<Snapshot> Store::List(const std::string& card) const
@@ -600,7 +612,7 @@ namespace MemcardBackup
 		FileSystem::FindFiles(BackupDirFor(card).c_str(), "*", FILESYSTEM_FIND_FILES, &found);
 		for (const FILESYSTEM_FIND_DATA& fd : found)
 		{
-			if (!fd.FileName.ends_with(".zip") && !fd.FileName.ends_with(".mcbak"))
+			if (!IsSnapshotFile(fd.FileName))
 				continue;
 			Snapshot snap = ReadSnapshot(fd.FileName, card);
 			// Two card names can share a folder after sanitising; list only this card's.
@@ -761,6 +773,36 @@ namespace MemcardBackup
 		return snap;
 	}
 
+	bool Store::BackUpBeforeReplacing(const std::string& card)
+	{
+		std::lock_guard lock(s_store_mutex);
+
+		const std::string card_path = CardPath(card);
+		std::string hash;
+		Error error;
+		if (!HashCard(card_path, &hash, &error))
+		{
+			Console.Warning("MemcardBackup: could not read %s to back it up: %s", card.c_str(), error.GetDescription().c_str());
+			return false;
+		}
+
+		const std::vector<Snapshot> existing = List(card);
+		if (!existing.empty() && existing.front().hash == hash)
+			return true;
+
+		// Before the snapshot and not after it: under a clock that has gone back the new one is not
+		// the newest, and pruning could delete it.
+		PruneLocked(card);
+
+		std::string why;
+		if (!WriteSnapshot(card, Reason::PreRestore, std::string(), Verify(card_path) == Health::Good, hash, &why).has_value())
+		{
+			Console.Warning("MemcardBackup: could not back up %s: %s", card.c_str(), why.c_str());
+			return false;
+		}
+		return true;
+	}
+
 	void Store::Prune(const std::string& card)
 	{
 		std::lock_guard lock(s_store_mutex);
@@ -778,6 +820,19 @@ namespace MemcardBackup
 		std::set<int> recent_days;
 		for (size_t i = 0; i < all.size() && i < KEEP_RECENT; i++)
 		{
+			keep.insert(all[i].path);
+			recent_days.insert(DayKey(all[i].taken_at_ms));
+		}
+
+		// The newest few whose contents no older snapshot has. Trying one backup after another adds
+		// copies of those backups, which must not push out the card the player had.
+		size_t originals = 0;
+		for (size_t i = 0; i < all.size() && originals < KEEP_RECENT; i++)
+		{
+			if (!all[i].hash.empty() && std::any_of(all.begin() + i + 1, all.end(),
+					[&](const Snapshot& older) { return older.hash == all[i].hash; }))
+				continue;
+			originals++;
 			keep.insert(all[i].path);
 			recent_days.insert(DayKey(all[i].taken_at_ms));
 		}
@@ -827,7 +882,6 @@ namespace MemcardBackup
 
 		const std::string live = CardPath(snap.card);
 		const std::string staging = live + ".restoring";
-		const std::string previous = live + ".previous";
 
 		// Unpack and check before touching the live card, so a backup that cannot be read changes
 		// nothing.
@@ -853,12 +907,26 @@ namespace MemcardBackup
 			}
 		}
 
+		return ReplaceLocked(snap.card, staging);
+	}
+
+	Outcome Store::Replace(const std::string& card, const std::string& staging, const std::function<bool()>& in_use)
+	{
+		std::lock_guard lock(s_store_mutex);
+		return ReplaceLocked(card, staging, in_use);
+	}
+
+	Outcome Store::ReplaceLocked(const std::string& card, const std::string& staging, const std::function<bool()>& in_use)
+	{
+		const std::string live = CardPath(card);
+		const std::string previous = live + ".previous";
+
 		// The card as it is now, broken or not, so restoring the wrong copy cannot destroy it.
 		if (m_ops->Exists(live))
 		{
 			const bool live_is_good = (Verify(live) == Health::Good);
 			std::string pre_error;
-			if (!WriteSnapshot(snap.card, Reason::PreRestore, std::string(), live_is_good, std::string(), &pre_error) &&
+			if (!WriteSnapshot(card, Reason::PreRestore, std::string(), live_is_good, std::string(), &pre_error) &&
 				live_is_good)
 			{
 				m_ops->Remove(staging);
@@ -869,7 +937,7 @@ namespace MemcardBackup
 		// Swap through a sidelined copy rather than deleting first, so a failure part-way leaves the
 		// original recoverable instead of leaving no card at all.
 		m_ops->Remove(previous);
-		if (m_ops->Exists(live) && !m_ops->Rename(live, previous))
+		if (m_ops->Exists(live) && ((in_use && in_use()) || !m_ops->Rename(live, previous)))
 		{
 			m_ops->Remove(staging);
 			return Fail("The current card is in use and could not be replaced.");
@@ -884,7 +952,7 @@ namespace MemcardBackup
 		}
 		m_ops->Remove(previous);
 
-		return Outcome{true, fmt::format("Restored {}.", snap.card)};
+		return Outcome{true, fmt::format("Restored {}.", card)};
 	}
 
 	void SetRestorePromptHandler(RestorePromptHandler handler)
@@ -923,12 +991,7 @@ namespace MemcardBackup
 #else
 		constexpr bool libretro = false;
 #endif
-#if defined(__APPLE__) && TARGET_OS_IPHONE
-		constexpr bool ios = true;
-#else
-		constexpr bool ios = false;
-#endif
-		return AutoBackupDefaultFor(android, libretro, ios);
+		return AutoBackupDefaultFor(android, libretro);
 	}
 
 	bool IsAutoBackupEnabled()
@@ -1023,6 +1086,11 @@ namespace MemcardBackup
 		return reports;
 	}
 
+	void WaitForRestore()
+	{
+		std::lock_guard lock(s_store_mutex);
+	}
+
 	void OnCardsReopening()
 	{
 		OnCardsReopening(VMManager::GetState() == VMState::Initializing);
@@ -1052,6 +1120,7 @@ namespace MemcardBackup
 
 	Outcome BackUpCardNow(const std::string& card)
 	{
+		std::lock_guard lock(s_store_mutex);
 		if (VMManager::GetState() != VMState::Shutdown)
 			return Fail("Memory cards can only be backed up while no game is running.");
 		Store store = Store::ForDataRoot();
@@ -1064,6 +1133,7 @@ namespace MemcardBackup
 
 	Outcome RestoreSnapshot(const Snapshot& snapshot)
 	{
+		std::lock_guard lock(s_store_mutex);
 		if (VMManager::GetState() != VMState::Shutdown)
 			return Fail("A backup can only be restored while no game is running.");
 		return Store::ForDataRoot().Restore(snapshot);
